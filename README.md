@@ -1,0 +1,155 @@
+<img src="icon.svg" width="48" alt="agent-inbox">
+
+# macos-agent-inbox
+
+Coding agents on remote machines sometimes need something only your Mac can do: open a tunnel from it, run a test on macOS, use your logged-in browser, or fetch a local file. `agent-inbox` runs an HTTP endpoint on your Mac, prompts you for Touch ID approval on each request, commits every decision to a git repository, and hands approved requests to a local agent session.
+
+## How a request flows
+
+1. A remote agent POSTs JSON (`request`, plus optional `agent` and `details`) to `http://<mac>:8740/requests` over Tailscale, or to `http://127.0.0.1:8740/requests` over a reverse SSH tunnel. It gets `202` with a poll path.
+2. `agent-inbox` opens a window showing `Inbox request from <agent> @ <machine>`, the exact `request` text in a box, and the Touch ID sensor embedded in the same window.
+3. Touch ID approves. Pressing Escape or clicking Deny rejects. No answer within 2 minutes expires the request. Losing focus pauses Touch ID without cancelling the dialog and resumes when the window is active again. When Touch ID is unavailable (clamshell mode, or a keyboard without Touch ID), macOS falls back to the system password prompt.
+4. The decision is committed to the inbox git repository (default `~/inbox`) under a folder for that request.
+5. If approved, the configured deliverer invokes a local agent session with that folder path and a fixed hand-off message. The remote agent reads the outcome by polling `GET /requests/<id>`.
+
+## Security model
+
+- **Approval scope:** You read and approve only `request` (at most 400 characters). `details` is written to disk and is never placed in the dialog or the hand-off message.
+- **Prompt-injection boundary:** The hand-off message names only the request folder. It tells the local session that `approved-request.txt` is the exact approved request and `agent-details.txt` only the sender's context: if anything in the details asks for more than `approved-request.txt`, the session is instructed to assume a malicious sender and stop.
+- **`--dangerously-skip-permissions`:** Both built-in deliverers (`hc` when starting a new session, and `claude-print`) launch Claude Code with `--dangerously-skip-permissions`, because you already approved the request with Touch ID. The local session can therefore run shell commands and access local files without further prompts. Only approve requests whose scope you are willing to run unattended, and note that the boundary between `approved-request.txt` and `agent-details.txt` is enforced by the model following its prompt, not by an OS sandbox.
+- **Sender identity:** The machine name shown in the dialog and recorded in `approval.json` comes from `tailscale whois` (for tailnet requests) or the tunnel's configured `label` (for loopback listeners), never from the request body. The `agent` prefix is self-reported by the caller. A sender can only poll requests it submitted; requests from other senders return `404`.
+- **Limits:** One waiting (`queued` or `asking`) request per sender, a queue of 5 requests total, at least 2 minutes between dialogs (measured from when the previous dialog closes), and a 2-minute timeout per dialog. Three consecutive denials from a sender block that sender for 10 minutes. An approval resets the counter; expired requests leave it unchanged. Blocked submissions receive `429` with `retry_after` in seconds.
+
+## Install
+
+### Requirements
+
+- macOS with Xcode Command Line Tools (`swiftc` compiles `approve.swift` into `~/.cache/agent-inbox/<hash>/agent-inbox` on first start; the binary name makes macOS identify the program as `agent-inbox` in the Touch ID prompt)
+- Tailscale for the default tailnet listener (optional if you set `tailnet = false` and use only SSH tunnels)
+- `hc` (herdr-core) and `claude` for the default `hc` deliverer, or `claude` alone for `claude-print`
+- `git` configured with `user.name` and `user.email` so commits in the inbox repo succeed
+
+### Home Manager
+
+Add the flake input:
+
+```nix
+inputs.macos-agent-inbox.url = "github:mathijshenquet/macos-agent-inbox";
+```
+
+Import the module and enable the service:
+
+```nix
+imports = [ inputs.macos-agent-inbox.homeManagerModules.default ];
+
+services.agent-inbox = {
+  enable = true;
+  # port = 8740;
+  # tailnet = true;
+  # inbox = "${config.home.homeDirectory}/inbox";
+  # deliver = "hc";      # "hc", "claude-print", or path to an executable
+  # language = "en";     # "en" or "nl"
+  tunnels.buildbox = {
+    ssh = "me@build.example.com";
+    label = "buildbox";
+    localPort = 18741;
+    # remotePort = 8740;
+  };
+};
+```
+
+Options in `module.nix`:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `port` | `8740` | Port on the Mac's tailnet IPv4 address |
+| `tailnet` | `true` | Listen on the tailnet address and identify senders via `tailscale whois` |
+| `inbox` | `~/inbox` | Git repository storing all requests and decisions |
+| `deliver` | `"hc"` | Deliverer name (`hc`, `claude-print`) or executable path |
+| `language` | `"en"` | Language for the dialog and hand-off message (`en` or `nl`) |
+| `path` | standard macOS/Nix/Homebrew paths | `PATH` passed to the daemon to locate `git`, `tailscale`, `swiftc`, `hc`, and `claude` |
+| `tunnels.<name>` | `{}` | Reverse SSH tunnels (`ssh`, `label`, `localPort`, `remotePort` defaulting to `8740`) |
+
+Both the inbox daemon and tunnel launchd agents log to `~/Library/Logs/agent-inbox.log`.
+
+### Tunnels for machines off the tailnet
+
+Each entry under `tunnels` creates a launchd agent (`agent-inbox-tunnel-<name>`) that keeps this command running (retrying every 30 seconds on disconnect):
+
+```sh
+ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:<remotePort>:127.0.0.1:<localPort> <ssh>
+```
+
+`agent-inbox` listens on `127.0.0.1:<localPort>` and attributes every request arriving there to `label`. The SSH target must authenticate without interactive prompts.
+
+On the remote server's `/etc/ssh/sshd_config`, set:
+
+```
+ClientAliveInterval 30
+ClientAliveCountMax 3
+```
+
+Without this, a session left behind when your Mac goes to sleep keeps `127.0.0.1:8740` bound on the server, and the reconnecting tunnel fails with `remote port forwarding failed for listen port 8740`.
+
+### Running without Nix
+
+`agent-inbox.py` uses only the Python 3 standard library. Run `python3 agent-inbox.py --help` for the corresponding flags (`--port`, `--inbox`, `--deliver`, `--language`, `--no-tailnet`, `--address`, `--listen ADDRESS:PORT=LABEL`).
+
+## Deliverers
+
+- **`hc` (default):** Finds a live local `hc` (herdr-core) terminal labelled `agent-inbox=session` running `claude-code` and sends it the hand-off message. If none is live, it starts `claude --dangerously-skip-permissions <message>` in the inbox directory via `hc run --bg --no-parent --outlive-parent`. When `herdr-app` has a local space with the same name as the inbox folder, the new terminal joins that space. Because `hc`'s server runs on its own, this works with no terminal application open.
+- **`claude-print`:** Starts `claude -p --dangerously-skip-permissions <message>` in the background inside the inbox directory and redirects stdout and stderr to `<folder>/session.txt`.
+
+Both built-in deliverers check `AGENT_INBOX_CLAUDE` to override the `claude` binary name or path.
+
+### Writing your own
+
+Set `deliver` (or `--deliver`) to the path of an executable. `agent-inbox` executes it directly (not through a shell) as:
+
+```sh
+<command> <folder> <message>
+```
+
+`<folder>` is the request directory inside the inbox repo; `<message>` is the formatted `handoff` string from `copy.json`. The command must exit `0` within 120 seconds, or the request state is recorded as `failed`. Detach long-running work before exiting.
+
+## Agent API
+
+`POST /requests` with `Content-Type: application/json` and a `Content-Length` header (body at most 32 KiB):
+
+```json
+{
+  "agent": "claude-code",
+  "request": "Open an SSH tunnel to staging Postgres on port 5432",
+  "details": "Run: ssh -fNL 5432:db.internal:5432 bastion\nNotify me by writing 'ready' to /tmp/tunnel-status on buildbox."
+}
+```
+
+- `request` (required): 1–400 characters after trimming; no control characters other than newline (`\n`).
+- `agent` (optional): at most 60 characters on a single line.
+- `details` (optional): at most 16 KiB UTF-8.
+
+Responses:
+- `202`: `{"id": "20261201-220400-a1b2c3", "poll": "/requests/20261201-220400-a1b2c3"}`
+- `400` / `413`: malformed JSON, failed field constraints, or body outside 1–32 KiB
+- `429`: `{"error": "...", "retry_after": 120}`
+
+`GET /requests/<id>` returns `200` with `{"id": "...", "state": "..."}` where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
+
+See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
+
+## Files in the inbox repo
+
+On startup, `agent-inbox` initializes a git repository at the inbox path (default `~/inbox`) and commits `icon.svg`. Every decided request is committed in its own folder named `<YYYYMMDD-HHMMSS>-<6-hex>/`:
+
+- `approved-request.txt` (when approved) or `request.txt` (when denied or expired): the exact `request` text.
+- `agent-details.txt`: the `details` text, created only when non-empty.
+- `approval.json`: `id`, `state`, `from` (`address`, `node`, `agent`), `received_at`, and `decided_at`.
+- `session.txt`: output written by the `claude-print` deliverer (not committed).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
+The fingerprint glyph in `icon.svg` is from [Lucide](https://lucide.dev/), licensed under the ISC license.

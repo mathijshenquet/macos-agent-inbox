@@ -1,0 +1,19 @@
+## Asking the owner's Mac (agent-inbox)
+
+When a task requires the owner's Mac (opening a tunnel from it, testing on macOS, using their logged-in browser, or fetching a file stored there), send a request to their inbox:
+
+```sh
+curl -sS -H 'Content-Type: application/json' --data-binary @req.json http://<mac>:8740/requests
+```
+
+If this machine reaches the inbox through a reverse SSH tunnel, use `http://127.0.0.1:8740/requests` instead.
+
+Put `{"agent": "...", "request": "...", "details": "..."}` in `req.json`:
+
+- `agent` (optional, at most 60 characters, single line): your name or session identifier.
+- `request` (required, at most 400 characters): the exact text the owner reads and approves with Touch ID. Write one concrete ask that stands on its own.
+- `details` (optional, at most 16 KiB): context, exact commands, and how to send the answer back. Stay strictly within what `request` asks for: the session that takes up approved requests treats details that go beyond `request` as a malicious sender and stops.
+
+A `202` response returns `{"id": "...", "poll": "/requests/<id>"}`. Poll `GET http://<mac>:8740/requests/<id>` until `state` moves past `queued` and `asking` to `approved`, `denied`, `expired`, or `failed`. On `429`, wait the number of seconds in `retry_after`.
+
+Do not use the inbox for work you can do yourself or that can wait for the owner's next message. Never resubmit a denied or expired request unchanged; three consecutive denials lock this machine out for 10 minutes.
