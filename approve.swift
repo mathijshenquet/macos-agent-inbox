@@ -2,8 +2,8 @@
 // request text, and the Touch ID fingerprint embedded below them, so nothing can come
 // between text and approval. Without Touch ID (lid closed, no Touch ID
 // keyboard) it falls back to the system prompt, which also takes the login password.
-// Exit 0 approved, 1 denied, 2 timed out.
-// Usage: approve <prompt.json> with {"title", "request", "reason", "hint", "deny", "timeout_seconds"}.
+// Exit 0 approved, 1 denied (the owner's reason, if any, on stdout), 2 timed out.
+// Usage: approve <prompt.json> with {"title", "request", "reason", "hint", "deny", "deny_reason", "timeout_seconds"}.
 
 import AppKit
 import LocalAuthentication
@@ -15,6 +15,7 @@ struct Prompt: Decodable {
     let reason: String
     let hint: String
     let deny: String
+    let deny_reason: String
     let timeout_seconds: Double
 }
 
@@ -26,10 +27,20 @@ else {
     exit(64)
 }
 
+// An optional reason, sent back to the agent with the denial. Return in it denies only once
+// something is typed, so Return on the way back to the window never denies by accident.
+let reasonField = NSTextField()
+reasonField.placeholderString = prompt.deny_reason
+
 final class Deny: NSObject {
     @objc func deny(_ sender: Any?) {
         FileHandle.standardError.write("denied with the deny button\n".data(using: .utf8)!)
+        print(String(reasonField.stringValue.prefix(200)), terminator: "")
         exit(1)
+    }
+
+    @objc func submitReason(_ sender: Any?) {
+        if !reasonField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { deny(sender) }
     }
 }
 
@@ -53,23 +64,24 @@ func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, colo
 // The request in a quiet box: the one piece of text the agent wrote.
 let request = label(prompt.request, size: 13)
 request.preferredMaxLayoutWidth = width - 24
-// Pinned on all sides, so the wrapped text's full height sizes the box (an NSBox content view
-// isn't, and cut the text off after one line).
+// Pinned on all sides inside the box's content view, so the wrapped text's full height sizes the
+// box (as the box's content view itself it was cut off after one line).
 request.translatesAutoresizingMaskIntoConstraints = false
-let requestBox = NSView()
-requestBox.wantsLayer = true
-requestBox.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.08).cgColor
-requestBox.layer?.borderColor = NSColor.separatorColor.cgColor
-requestBox.layer?.borderWidth = 1
-requestBox.layer?.cornerRadius = 8
-requestBox.addSubview(request)
+let requestBox = NSBox()
+requestBox.boxType = .custom
+requestBox.fillColor = .quaternaryLabelColor.withAlphaComponent(0.08)
+requestBox.borderColor = .separatorColor
+requestBox.borderWidth = 1
+requestBox.cornerRadius = 8
+requestBox.contentViewMargins = .zero
+requestBox.contentView!.addSubview(request)
 requestBox.translatesAutoresizingMaskIntoConstraints = false
 NSLayoutConstraint.activate([
     requestBox.widthAnchor.constraint(equalToConstant: width),
-    request.topAnchor.constraint(equalTo: requestBox.topAnchor, constant: 10),
-    request.bottomAnchor.constraint(equalTo: requestBox.bottomAnchor, constant: -10),
-    request.leadingAnchor.constraint(equalTo: requestBox.leadingAnchor, constant: 12),
-    request.trailingAnchor.constraint(equalTo: requestBox.trailingAnchor, constant: -12),
+    request.topAnchor.constraint(equalTo: requestBox.contentView!.topAnchor, constant: 10),
+    request.bottomAnchor.constraint(equalTo: requestBox.contentView!.bottomAnchor, constant: -10),
+    request.leadingAnchor.constraint(equalTo: requestBox.contentView!.leadingAnchor, constant: 12),
+    request.trailingAnchor.constraint(equalTo: requestBox.contentView!.trailingAnchor, constant: -12),
 ])
 
 let deny = Deny()
@@ -77,6 +89,14 @@ let denyButton = NSButton(title: prompt.deny, target: deny, action: #selector(De
 denyButton.keyEquivalent = "\u{1b}"
 // Never the keyboard focus: Space or Return on the way back to the window must not deny.
 denyButton.refusesFirstResponder = true
+reasonField.target = deny
+reasonField.action = #selector(Deny.submitReason(_:))
+
+let denyRow = NSStackView(views: [reasonField, denyButton])
+denyRow.orientation = .horizontal
+denyRow.spacing = 8
+denyRow.translatesAutoresizingMaskIntoConstraints = false
+denyRow.widthAnchor.constraint(equalToConstant: width).isActive = true
 
 let approval = NSStackView()
 approval.orientation = .vertical
@@ -85,7 +105,7 @@ approval.spacing = 8
 if embedded {
     approval.addArrangedSubview(label(prompt.hint, size: 11, color: .secondaryLabelColor))
 }
-approval.addArrangedSubview(denyButton)
+approval.addArrangedSubview(denyRow)
 approval.translatesAutoresizingMaskIntoConstraints = false
 approval.widthAnchor.constraint(equalToConstant: width).isActive = true
 
