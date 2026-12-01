@@ -95,7 +95,6 @@ class Gate:
                 "request": request,
                 "details": details,
                 "reply_to": reply_to,
-                "deny_reason": "",
                 "state": "queued",
                 "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
@@ -109,10 +108,7 @@ class Gate:
             item = self.requests.get(id)
             if not item or item["sender"] != sender:
                 return 404, {"error": "no such request from this sender"}
-            reply = {"id": id, "state": item["state"]}
-            if item["deny_reason"]:
-                reply["reason"] = item["deny_reason"]
-            return 200, reply
+            return 200, {"id": id, "state": item["state"]}
 
     def run(self):
         while True:
@@ -152,17 +148,12 @@ class Gate:
             "reason": copy["reason"].format(host=host),
             "hint": copy["hint"],
             "deny": copy["deny"],
-            "deny_reason": copy["deny_reason"],
             "timeout_seconds": DIALOG_TIMEOUT,
         }
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
             json.dump(prompt, file)
         try:
-            result = subprocess.run([str(self.helper), file.name], capture_output=True, text=True, timeout=DIALOG_TIMEOUT + 120)
-            code = result.returncode
-            sys.stderr.write(result.stderr)
-            if code == 1:
-                item["deny_reason"] = CONTROL.sub(" ", result.stdout.strip())[:200]
+            code = subprocess.run([str(self.helper), file.name], timeout=DIALOG_TIMEOUT + 120).returncode
         except subprocess.TimeoutExpired:
             code = 2
         finally:
@@ -176,8 +167,6 @@ class Gate:
         if not item["reply_to"]:
             return
         message = self.copy[f"{item['state']}_message"].format(id=item["id"])
-        if item["deny_reason"]:
-            message += " " + self.copy["reason_suffix"].format(reason=item["deny_reason"])
         def send():
             try:
                 subprocess.run(["hc", "send", item["reply_to"], message], check=True, capture_output=True, timeout=120)
@@ -208,7 +197,6 @@ class Gate:
             "id": item["id"],
             "state": item["state"],
             "from": {"address": item["ip"], "node": host, "agent": item["agent"] or None, "reply_to": item["reply_to"] or None},
-            "deny_reason": item["deny_reason"] or None,
             "received_at": item["received_at"],
             "decided_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }

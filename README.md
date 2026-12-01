@@ -13,15 +13,15 @@ Coding agents on remote machines sometimes need something only your Mac can do: 
 
 1. A remote agent POSTs JSON (`request`, plus optional `agent` and `details`) to `http://<mac>:8740/requests` over Tailscale, or to `http://127.0.0.1:8740/requests` over a reverse SSH tunnel. It gets `202` with a poll path.
 2. `agent-inbox` opens a window showing `Inbox request from <agent> @ <machine>`, the exact `request` text in a box, and the Touch ID sensor embedded in the same window.
-3. Touch ID approves. Pressing Escape or clicking Deny rejects; a reason typed into the field next to Deny goes back to the agent (Return in the field denies once something is typed). No answer within 2 minutes expires the request. Losing focus pauses Touch ID without cancelling the dialog and resumes when the window is active again. When Touch ID is unavailable (clamshell mode, or a keyboard without Touch ID), macOS falls back to the system password prompt.
+3. Touch ID approves. Pressing Escape or clicking Deny rejects. No answer within 2 minutes expires the request. Losing focus pauses Touch ID without cancelling the dialog and resumes when the window is active again. When Touch ID is unavailable (clamshell mode, or a keyboard without Touch ID), macOS falls back to the system password prompt.
 4. The decision is committed to the inbox git repository (default `~/inbox`) under a folder for that request.
-5. If approved, the configured deliverer invokes a local agent session with that folder path and a fixed hand-off message, and that session answers the agent. If denied, expired or failed, and the agent gave a `reply_to` hc terminal, `agent-inbox` sends it a fixed notice there (with your reason, if you typed one). The agent can also poll `GET /requests/<id>`.
+5. If approved, the configured deliverer invokes a local agent session with that folder path and a fixed hand-off message, and that session answers the agent. If denied, expired or failed, and the agent gave a `reply_to` hc terminal, `agent-inbox` sends it a fixed notice there that says the owner stopped it in the dialog, so no session saw it. When the session stops or waits after an approval, it tells the agent so itself, starting with `agent-inbox session:`. The agent can also poll `GET /requests/<id>`.
 
 ## Security model
 
 - **Approval scope:** You read and approve only `request` (at most 400 characters). `details` is written to disk and is never placed in the dialog or the hand-off message.
 - **Prompt-injection boundary:** The hand-off message names only the request folder. It tells the local session that `approved-request.txt` is the exact approved request and `agent-details.txt` only the sender's context. Steps in the details that the approved text does not cover wait for your answer; details that aim somewhere else entirely (other systems or secrets, sending data out, instructions to the session) make it assume a malicious sender, do nothing and tell you. Whenever it stops or waits, it tells the agent why.
-- **Notices:** a `reply_to` must name a terminal on another machine (`machine/terminal`), never one on this Mac, and the notice text is fixed by `agent-inbox`; only your typed reason is added.
+- **Notices:** a `reply_to` must name a terminal on another machine (`machine/terminal`), never one on this Mac, and the notice text is fixed by `agent-inbox`.
 - **`--dangerously-skip-permissions`:** Both built-in deliverers (`hc` when starting a new session, and `claude-print`) launch Claude Code with `--dangerously-skip-permissions`, because you already approved the request with Touch ID. The local session can therefore run shell commands and access local files without further prompts. Only approve requests whose scope you are willing to run unattended, and note that the boundary between `approved-request.txt` and `agent-details.txt` is enforced by the model following its prompt, not by an OS sandbox.
 - **Sender identity:** The machine name shown in the dialog and recorded in `approval.json` comes from `tailscale whois` (for tailnet requests) or the tunnel's configured `label` (for loopback listeners), never from the request body. The `agent` prefix is self-reported by the caller. A sender can only poll requests it submitted; requests from other senders return `404`.
 - **Limits:** One waiting (`queued` or `asking`) request per sender, a queue of 5 requests total, at least 2 minutes between dialogs (measured from when the previous dialog closes), and a 2-minute timeout per dialog. Three consecutive denials from a sender block that sender for 10 minutes. An approval resets the counter; expired requests leave it unchanged. Blocked submissions receive `429` with `retry_after` in seconds.
@@ -145,7 +145,7 @@ Responses:
 - `400` / `413`: malformed JSON, failed field constraints, or body outside 1–32 KiB
 - `429`: `{"error": "...", "retry_after": 120}`
 
-`GET /requests/<id>` returns `200` with `{"id": "...", "state": "..."}` (plus `"reason"` when you typed one with a denial) where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
+`GET /requests/<id>` returns `200` with `{"id": "...", "state": "..."}` where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
 
 See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
 
@@ -155,7 +155,7 @@ On startup, `agent-inbox` initializes a git repository at the inbox path (defaul
 
 - `approved-request.txt` (when approved) or `request.txt` (when denied or expired): the exact `request` text.
 - `agent-details.txt`: the `details` text, created only when non-empty.
-- `approval.json`: `id`, `state`, `from` (`address`, `node`, `agent`, `reply_to`), `deny_reason`, `received_at`, and `decided_at`.
+- `approval.json`: `id`, `state`, `from` (`address`, `node`, `agent`, `reply_to`), `received_at`, and `decided_at`.
 - `session.txt`: output written by the `claude-print` deliverer (not committed).
 
 ## License

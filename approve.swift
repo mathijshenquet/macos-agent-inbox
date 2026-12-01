@@ -2,8 +2,8 @@
 // request text, and the Touch ID fingerprint embedded below them, so nothing can come
 // between text and approval. Without Touch ID (lid closed, no Touch ID
 // keyboard) it falls back to the system prompt, which also takes the login password.
-// Exit 0 approved, 1 denied (the owner's reason, if any, on stdout), 2 timed out.
-// Usage: approve <prompt.json> with {"title", "request", "reason", "hint", "deny", "deny_reason", "timeout_seconds"}.
+// Exit 0 approved, 1 denied, 2 timed out.
+// Usage: approve <prompt.json> with {"title", "request", "reason", "hint", "deny", "timeout_seconds"}.
 
 import AppKit
 import LocalAuthentication
@@ -15,7 +15,6 @@ struct Prompt: Decodable {
     let reason: String
     let hint: String
     let deny: String
-    let deny_reason: String
     let timeout_seconds: Double
 }
 
@@ -27,20 +26,10 @@ else {
     exit(64)
 }
 
-// An optional reason, sent back to the agent with the denial. Return in it denies only once
-// something is typed, so Return on the way back to the window never denies by accident.
-let reasonField = NSTextField()
-reasonField.placeholderString = prompt.deny_reason
-
 final class Deny: NSObject {
     @objc func deny(_ sender: Any?) {
         FileHandle.standardError.write("denied with the deny button\n".data(using: .utf8)!)
-        print(String(reasonField.stringValue.prefix(200)), terminator: "")
         exit(1)
-    }
-
-    @objc func submitReason(_ sender: Any?) {
-        if !reasonField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { deny(sender) }
     }
 }
 
@@ -89,14 +78,6 @@ let denyButton = NSButton(title: prompt.deny, target: deny, action: #selector(De
 denyButton.keyEquivalent = "\u{1b}"
 // Never the keyboard focus: Space or Return on the way back to the window must not deny.
 denyButton.refusesFirstResponder = true
-reasonField.target = deny
-reasonField.action = #selector(Deny.submitReason(_:))
-
-let denyRow = NSStackView(views: [reasonField, denyButton])
-denyRow.orientation = .horizontal
-denyRow.spacing = 8
-denyRow.translatesAutoresizingMaskIntoConstraints = false
-denyRow.widthAnchor.constraint(equalToConstant: width).isActive = true
 
 let approval = NSStackView()
 approval.orientation = .vertical
@@ -105,7 +86,7 @@ approval.spacing = 8
 if embedded {
     approval.addArrangedSubview(label(prompt.hint, size: 11, color: .secondaryLabelColor))
 }
-approval.addArrangedSubview(denyRow)
+approval.addArrangedSubview(denyButton)
 approval.translatesAutoresizingMaskIntoConstraints = false
 approval.widthAnchor.constraint(equalToConstant: width).isActive = true
 

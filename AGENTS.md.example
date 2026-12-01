@@ -13,7 +13,7 @@ Put `{"agent": "...", "request": "...", "details": "...", "reply_to": "..."}` in
 - `agent` (optional, at most 60 characters, single line): your name or session identifier.
 - `request` (required, at most 400 characters): the exact text the owner reads and approves with Touch ID. Write one concrete ask that stands on its own.
 - `details` (optional, at most 16 KiB): context, exact commands, and how to send the answer back. Keep everything you need inside what `request` says: the session that takes an approved request up asks the owner before any step the request does not cover, and treats details that aim elsewhere as a malicious sender.
-- `reply_to` (optional): your hc terminal as `machine/terminal`. A denial (with the owner's reason, if any), an expiry or a failure is sent there; an approved request is answered by the session that takes it up.
+- `reply_to` (optional): your hc terminal as `machine/terminal`. A denial or expiry in the approval dialog is sent there by the inbox itself (no session saw the request then); after an approval, the session that takes it up answers there, and a message from it starts with `agent-inbox session:`, also when it stopped or waits for the owner.
 
 A `202` response returns `{"id": "...", "poll": "/requests/<id>"}`. Poll `GET http://<mac>:8740/requests/<id>` until `state` moves past `queued` and `asking` to `approved`, `denied`, `expired`, or `failed`. On `429`, wait the number of seconds in `retry_after`.
 

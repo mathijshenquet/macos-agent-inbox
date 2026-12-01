@@ -20,7 +20,6 @@ PROMPT = {
     "reason": "approve a request from build-box",
     "hint": "Use Touch ID to approve",
     "deny": "Deny",
-    "deny_reason": "Reason (optional)",
     "timeout_seconds": 10,
 }
 SNAPSHOT = """DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
