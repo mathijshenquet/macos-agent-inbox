@@ -48,11 +48,11 @@ def main():
             subprocess.run([work / "agent-inbox", work / "prompt.json", raw], env={**os.environ, "SNAP_APPEARANCE": mode})
             # Rounded window corners and a shadow, as macOS draws them.
             subprocess.run([
-                "magick", raw,
+                "magick", raw, "-alpha", "off",
                 "(", "+clone", "-alpha", "extract", "-draw", "fill black polygon 0,0 0,30 30,0 fill white circle 30,30 30,0",
                 "(", "+clone", "-flip", ")", "-compose", "Multiply", "-composite",
                 "(", "+clone", "-flop", ")", "-compose", "Multiply", "-composite", ")",
-                "-alpha", "off", "-compose", "CopyOpacity", "-composite",
+                "-alpha", "off", "-compose", "CopyOpacity", "-composite", "-compose", "Over",
                 "(", "+clone", "-background", "black", "-shadow", "35x16+0+8", ")", "+swap",
                 "-background", "none", "-layers", "merge", "+repage", "-strip",
                 HERE / f"dialog-{mode}.png",
