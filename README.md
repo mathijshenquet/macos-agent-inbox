@@ -4,6 +4,11 @@
 
 Coding agents on remote machines sometimes need something only your Mac can do: open a tunnel from it, run a test on macOS, use your logged-in browser, or fetch a local file. `agent-inbox` runs an HTTP endpoint on your Mac, prompts you for Touch ID approval on each request, commits every decision to a git repository, and hands approved requests to a local agent session.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dialog-dark.png">
+  <img src="docs/dialog-light.png" width="460" alt="The approval window: who asks, the request text, and the Touch ID sensor in one window">
+</picture>
+
 ## How a request flows
 
 1. A remote agent POSTs JSON (`request`, plus optional `agent` and `details`) to `http://<mac>:8740/requests` over Tailscale, or to `http://127.0.0.1:8740/requests` over a reverse SSH tunnel. It gets `202` with a poll path.
