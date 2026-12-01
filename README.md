@@ -53,6 +53,7 @@ services.agent-inbox = {
   # tailnet = true;
   # inbox = "${config.home.homeDirectory}/inbox";
   # deliver = "hc";      # "hc", "claude-print", or path to an executable
+  # model = "opus";     # claude --model for the agent session
   # language = "en";     # "en" or "nl"
   tunnels.buildbox = {
     ssh = "me@build.example.com";
@@ -71,6 +72,7 @@ Options in `module.nix`:
 | `tailnet` | `true` | Listen on the tailnet address and identify senders via `tailscale whois` |
 | `inbox` | `~/inbox` | Git repository storing all requests and decisions |
 | `deliver` | `"hc"` | Deliverer name (`hc`, `claude-print`) or executable path |
+| `model` | `null` | Model for the agent session (`claude --model`, e.g. `"opus"`); `null` keeps claude's default |
 | `language` | `"en"` | Language for the dialog and hand-off message (`en` or `nl`) |
 | `path` | standard macOS/Nix/Homebrew paths | `PATH` passed to the daemon to locate `git`, `tailscale`, `swiftc`, `hc`, and `claude` |
 | `tunnels.<name>` | `{}` | Reverse SSH tunnels (`ssh`, `label`, `localPort`, `remotePort` defaulting to `8740`) |
@@ -107,7 +109,7 @@ Without this, a session left behind when your Mac goes to sleep keeps `127.0.0.1
 - **`hc` (default):** Finds a live local `hc` (herdr-core) terminal labelled `agent-inbox=session` running `claude-code` and sends it the hand-off message. If none is live, it starts `claude --dangerously-skip-permissions <message>` in the inbox directory via `hc run --bg --no-parent --outlive-parent`. When `herdr-app` has a local space with the same name as the inbox folder, the new terminal joins that space. Because `hc`'s server runs on its own, this works with no terminal application open.
 - **`claude-print`:** Starts `claude -p --dangerously-skip-permissions <message>` in the background inside the inbox directory and redirects stdout and stderr to `<folder>/session.txt`.
 
-Both built-in deliverers check `AGENT_INBOX_CLAUDE` to override the `claude` binary name or path.
+Both built-in deliverers check `AGENT_INBOX_CLAUDE` to override the `claude` binary name or path, and pass `AGENT_INBOX_MODEL` (set from `model`) as `--model`.
 
 ### Writing your own
 

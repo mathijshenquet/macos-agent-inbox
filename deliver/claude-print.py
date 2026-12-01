@@ -4,7 +4,7 @@ Usage: claude-print.py <folder> <message>
 
 Runs `claude -p --dangerously-skip-permissions <message>` in the inbox folder, in the
 background, and writes what it prints to <folder>/session.txt. AGENT_INBOX_CLAUDE overrides the
-claude command.
+claude command; AGENT_INBOX_MODEL, when set, is its --model.
 """
 
 import os
@@ -16,9 +16,11 @@ from pathlib import Path
 def main():
     folder, message = Path(sys.argv[1]), sys.argv[2]
     claude = os.environ.get("AGENT_INBOX_CLAUDE", "claude")
+    model = os.environ.get("AGENT_INBOX_MODEL")
+    flags = ["--model", model] if model else []
     with open(folder / "session.txt", "wb") as output:
         subprocess.Popen(
-            [claude, "-p", "--dangerously-skip-permissions", message],
+            [claude, "-p", *flags, "--dangerously-skip-permissions", message],
             cwd=folder.parent,
             stdin=subprocess.DEVNULL,
             stdout=output,

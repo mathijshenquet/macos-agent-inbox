@@ -8,7 +8,7 @@ approved the request with Touch ID, so the session runs without permission promp
 runs on its own, so this keeps working with no terminal app open.
 
 When herdr-app has a space named like the inbox folder, the new terminal joins that space.
-AGENT_INBOX_CLAUDE overrides the claude command.
+AGENT_INBOX_CLAUDE overrides the claude command; AGENT_INBOX_MODEL, when set, is its --model.
 """
 
 import json
@@ -46,8 +46,10 @@ def main():
     if space:
         labels += ["--label", f"herdr.space={space}"]
     claude = os.environ.get("AGENT_INBOX_CLAUDE", "claude")
+    model = os.environ.get("AGENT_INBOX_MODEL")
+    flags = ["--model", model] if model else []
     hc("run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", str(inbox), *labels,
-       claude, "--dangerously-skip-permissions", message)
+       claude, *flags, "--dangerously-skip-permissions", message)
 
 
 if __name__ == "__main__":

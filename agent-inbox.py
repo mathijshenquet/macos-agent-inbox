@@ -18,6 +18,7 @@ names only the request's folder.
 import argparse
 import hashlib
 import http.server
+import os
 import json
 import re
 import secrets
@@ -291,6 +292,7 @@ def main():
     parser.add_argument("--inbox", type=Path, default=Path.home() / "inbox")
     parser.add_argument("--deliver", default="hc", metavar="hc|claude-print|COMMAND",
                         help="who takes an approved request up; COMMAND gets <folder> <message>")
+    parser.add_argument("--model", help="model for the agent session, passed to the deliverer as AGENT_INBOX_MODEL")
     parser.add_argument("--language", default="en", help="the dialog's and hand-off's language, from copy.json")
     parser.add_argument("--icon", type=Path, default=HERE / "icon.svg")
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "agent-inbox")
@@ -302,6 +304,8 @@ def main():
     if args.no_tailnet and not args.listen:
         parser.error("--no-tailnet needs at least one --listen")
 
+    if args.model:
+        os.environ["AGENT_INBOX_MODEL"] = args.model
     copy = json.loads((HERE / "copy.json").read_text())[args.language]
     prepare_inbox(args.inbox, args.icon)
     helper = build_helper(HERE / "approve.swift", args.cache)

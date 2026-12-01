@@ -43,6 +43,12 @@ in
       default = "hc";
       description = "Who takes an approved request up: `hc`, `claude-print`, or a command that gets `<folder> <message>`.";
     };
+    model = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "opus";
+      description = "Model for the agent session that takes approved requests up (claude --model); null keeps claude's default.";
+    };
     language = lib.mkOption {
       type = lib.types.enum [
         "en"
@@ -121,6 +127,10 @@ in
             cfg.deliver
             "--language"
             cfg.language
+          ]
+          ++ lib.optionals (cfg.model != null) [
+            "--model"
+            cfg.model
           ]
           ++ lib.optional (!cfg.tailnet) "--no-tailnet"
           ++ lib.concatLists (
