@@ -69,13 +69,19 @@ Options in `module.nix`:
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `port` | `8740` | Port on the Mac's tailnet IPv4 address |
+| `port` | `8740` | Port on the Mac's tailnet IPv4 address (and loopback when `local = true`) |
 | `tailnet` | `true` | Listen on the tailnet address and identify senders via `tailscale whois` |
+| `local` | `false` | Also listen on `127.0.0.1:<port>` so local agents on this Mac work even offline |
 | `inbox` | `~/inbox` | Git repository storing all requests and decisions |
 | `deliver` | `"hc"` | Deliverer name (`hc`, `claude-print`) or executable path |
 | `model` | `null` | Model for the agent session (`claude --model`, e.g. `"opus"`); `null` keeps claude's default |
 | `language` | `"en"` | Language for the dialog and hand-off message (`en` or `nl`) |
-| `path` | standard macOS/Nix/Homebrew paths | `PATH` passed to the daemon to locate `git`, `tailscale`, `swiftc`, `hc`, and `claude` |
+| `secrets.enable` | `false` | Enable Touch-ID-gated `/secrets` endpoints and install `agent-inbox-secret` |
+| `secrets.backend` | `"keychain"` | Secret backend: `keychain` (macOS Keychain), `1password`, or executable path |
+| `secrets.service` | `"agent-inbox"` | Keychain service name or 1Password vault name |
+| `secrets.signIdentity` | `null` | macOS codesign identity for the Touch ID/Keychain helper (binds Keychain ACLs to this binary across rebuilds) |
+| `secrets.signIdentifier` | `"nl.mthq.agent-inbox"` | Bundle identifier used when signing the helper |
+| `path` | standard macOS/Nix/Homebrew paths | `PATH` passed to the daemon to locate `git`, `tailscale`, `swiftc`, `codesign`, `hc`, and `claude` |
 | `tunnels.<name>` | `{}` | Reverse SSH tunnels (`ssh`, `label`, `localPort`, `remotePort` defaulting to `8740`) |
 
 Both the inbox daemon and tunnel launchd agents log to `~/Library/Logs/agent-inbox.log`.
@@ -148,6 +154,46 @@ Responses:
 `POST /requests/<id>/messages` with `{"message": "..."}` (at most 2000 characters) talks to the session that took an approved request up, while the request is open. Each message reaches the session as one turn that starts with `[agent-inbox · <machine> · request <id>]:`, so everything in it is attributed to the sender and none of it to you. Only the original sender can write, at most 20 messages per request and one every 5 seconds. The conversation closes when the session runs `touch <folder>/closed`, or after 30 minutes without messages; then the endpoint answers `409`. Replies come back the way the request named (`reply_to` or the details). Messages need the `hc` deliverer and a live session; they are recorded in `messages/` in the request's folder.
 
 `GET /requests/<id>` returns `200` with `{"id": "...", "state": "...", "open": true|false}` where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
+
+## Secrets broker (opt-in)
+
+When `services.agent-inbox.secrets.enable = true` (or `--secret-backend`), `agent-inbox` exposes deterministic Touch-ID-gated secret endpoints alongside `/requests`. No LLM session runs on secret requests, and secret values are **never** written to `~/inbox` or logs.
+
+### Security properties
+
+- **Hardware-bound Keychain ACLs (default `keychain` backend):** when `secrets.signIdentity` is set (e.g. an Apple Developer ID or local code-signing cert), `approve.swift` is signed with Hardened Runtime and a stable identifier. Items stored via `agent-inbox-secret set <name>` get a Keychain ACL trusting only that signed binary, and `approve.swift` only reads Keychain items *after* Touch ID succeeds while rendering every requested secret name in its own unforgeable section of the dialog. Even local processes on the Mac cannot silently read those secrets via `/usr/bin/security`.
+- **Backend-agnostic:** swap `secrets.backend` to `"1password"` (uses `secrets/1password.py` via `op`) or any executable supporting `<backend> list` and `<backend> get <name>` (exit `44` if missing).
+- **One-shot claim + auto-wipe:** after Touch ID approval, the first `GET /secrets/<id>` from the original sender returns `{"id", "state": "approved", "secrets": {...}}` with `Cache-Control: no-store` and immediately wipes the values from daemon memory (`state` becomes `claimed`). Unclaimed values are auto-wiped after 60 seconds (`expired_unclaimed`).
+- **Per-host list access:** `GET /secrets` returns `403` until the host gets a one-time Touch ID approval via `POST /secrets/list-access`. Approved hosts are recorded in `~/inbox/secret-list-allow.json` and can be revoked with `agent-inbox-secret revoke-list <host>`.
+
+### Endpoints
+
+- `POST /secrets`: `{"names": ["wandb-api-key", ...], "reason": "...", "agent": "..."}` (or `"name": "..."`) → `202 {"id", "poll"}`
+- `GET /secrets/<id>`: poll until `approved` (returns `"secrets"` once), `claimed`, `denied`, `expired`, `expired_unclaimed`, `missing`, or `failed`
+- `GET /secrets`: `200 {"names": [...]}` for approved hosts, else `403`
+- `POST /secrets/list-access`: request one-time list permission for this host (`200` if already allowed, else `202 {"id", "poll"}`)
+
+### Client CLI (`agent-inbox-secret`)
+
+Install on remote Linux or macOS hosts via `inputs.macos-agent-inbox.homeManagerModules.client` (`programs.agent-inbox-secret.enable = true`):
+
+```sh
+# Inject one or more secrets into a subprocess in-memory (never touches disk)
+agent-inbox-secret run --env WANDB_API_KEY=wandb-api-key --reason "run sweep" -- uv run train.py
+
+# Print a single secret to stdout
+agent-inbox-secret get wandb-api-key --reason "configure cli"
+
+# List available secret names (requests one-time host approval if needed)
+agent-inbox-secret list
+
+# On your Mac: manage Keychain secrets and host list permissions
+agent-inbox-secret set wandb-api-key
+agent-inbox-secret rm wandb-api-key
+agent-inbox-secret local-list
+agent-inbox-secret list-allowed
+agent-inbox-secret revoke-list buildbox
+```
 
 See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
 
