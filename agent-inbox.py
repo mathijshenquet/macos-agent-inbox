@@ -84,6 +84,24 @@ def valid_secret_name(name: object) -> bool:
     return isinstance(name, str) and bool(SECRET_NAME.fullmatch(name)) and ".." not in name
 
 
+def _normalize_secret_items(entries: list) -> list[dict[str, str]]:
+    by_name: dict[str, str] = {}
+    for entry in entries:
+        if isinstance(entry, str) and valid_secret_name(entry):
+            by_name.setdefault(entry, "")
+        elif isinstance(entry, dict) and valid_secret_name(entry.get("name")):
+            name = entry["name"]
+            desc = entry.get("description")
+            by_name[name] = desc.strip() if isinstance(desc, str) else ""
+    result: list[dict[str, str]] = []
+    for name in sorted(by_name):
+        item: dict[str, str] = {"name": name}
+        if by_name[name]:
+            item["description"] = by_name[name]
+        result.append(item)
+    return result
+
+
 class Gate:
     def __init__(
         self,
@@ -96,10 +114,12 @@ class Gate:
         secret_service: str = "agent-inbox",
         secret_env_file: Path | None = None,
         ensure_helper=None,
+        icon: Path | None = None,
     ):
         self.inbox = inbox
         self.helper = helper
         self.ensure_helper = ensure_helper
+        self.icon = icon or (HERE / "icon.svg")
         self.deliver = deliver
         self.copy = copy
         self.tailnet = tailnet
@@ -181,7 +201,7 @@ class Gate:
             env.update(load_env_file(self.secret_env_file))
         return env
 
-    def list_secrets(self) -> list[str]:
+    def list_secret_items(self) -> list[dict[str, str]]:
         if not self.secret_backend:
             raise RuntimeError("secrets are disabled")
         if self.secret_backend == "keychain":
@@ -192,8 +212,8 @@ class Gate:
                 text=True,
                 timeout=30,
             )
-            names = json.loads(res.stdout or "[]")
-            return sorted({n for n in names if valid_secret_name(n)})
+            raw_parsed = json.loads(res.stdout or "[]")
+            return _normalize_secret_items(raw_parsed)
         res = subprocess.run(
             [*self.secret_backend_cmd, "list"],
             check=True,
@@ -207,10 +227,13 @@ class Gate:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
-                return sorted({n for n in parsed if valid_secret_name(n)})
+                return _normalize_secret_items(parsed)
         except ValueError:
             pass
-        return sorted({line.strip() for line in raw.splitlines() if valid_secret_name(line.strip())})
+        return [{"name": n} for n in sorted({line.strip() for line in raw.splitlines() if valid_secret_name(line.strip())})]
+
+    def list_secrets(self) -> list[str]:
+        return [item["name"] for item in self.list_secret_items()]
 
     def _fetch_external_secrets(self, names: list[str]) -> tuple[dict[str, str], list[str]]:
         env = self._backend_env()
@@ -363,7 +386,8 @@ class Gate:
                 "request_access": "/secrets/list-access",
             }
         try:
-            return 200, {"names": self.list_secrets()}
+            items = self.list_secret_items()
+            return 200, {"names": [i["name"] for i in items], "items": items}
         except Exception as error:
             log(f"secret list failed for {host}: {type(error).__name__}")
             return 502, {"error": "could not read secret list from backend"}
@@ -387,7 +411,8 @@ class Gate:
         allow_key, host = ident
         if self._is_list_allowed(allow_key):
             try:
-                return 200, {"state": "approved", "names": self.list_secrets()}
+                items = self.list_secret_items()
+                return 200, {"state": "approved", "names": [i["name"] for i in items], "items": items}
             except Exception as error:
                 log(f"secret list failed for {host}: {type(error).__name__}")
                 return 502, {"error": "could not read secret list from backend"}
@@ -450,7 +475,8 @@ class Gate:
         if not allow_key or not self._is_list_allowed(allow_key):
             return 403, {"error": "list access has been revoked"}
         try:
-            return 200, {"id": id, "state": "approved", "names": self.list_secrets()}
+            items = self.list_secret_items()
+            return 200, {"id": id, "state": "approved", "names": [i["name"] for i in items], "items": items}
         except Exception as error:
             log(f"secret list failed on poll {id}: {type(error).__name__}")
             return 502, {"error": "could not read secret list from backend"}
@@ -631,10 +657,18 @@ class Gate:
     def ask(self, item: dict, host: str) -> tuple[str, str]:
         copy = self.copy
         kind = item.get("kind", "request")
+        has_agent = bool(item["agent"])
+        title_tpl = copy["title"] if has_agent else copy["title_without_agent"]
+        title = title_tpl.format(agent=item["agent"], host=host)
+        icon_path = str(self.icon) if self.icon.exists() else None
         if kind == "secret":
-            title_tpl = copy["secret_title"] if item["agent"] else copy["secret_title_without_agent"]
+            count = len(item["names"])
+            sub_base = "secret_subtitle_one" if count == 1 else "secret_subtitle_many"
+            sub_tpl = copy[sub_base] if has_agent else copy[f"{sub_base}_without_agent"]
             prompt = {
-                "title": title_tpl.format(agent=item["agent"], host=host),
+                "title": title,
+                "subtitle": sub_tpl.format(agent=item["agent"], host=host, count=count),
+                "icon": icon_path,
                 "request": item["request"],
                 "reason": copy["secret_reason"].format(host=host),
                 "hint": copy["hint"],
@@ -646,12 +680,14 @@ class Gate:
             if self.secret_backend == "keychain":
                 prompt["keychain_service"] = self.secret_service
         elif kind == "secret-list-access":
-            title_tpl = copy["secret_list_title"] if item["agent"] else copy["secret_list_title_without_agent"]
+            sub_tpl = copy["secret_list_subtitle"] if has_agent else copy["secret_list_subtitle_without_agent"]
             body = copy["secret_list_request"].format(host=host)
             if item["request"]:
                 body = f"{body}\n\n{item['request']}"
             prompt = {
-                "title": title_tpl.format(agent=item["agent"], host=host),
+                "title": title,
+                "subtitle": sub_tpl.format(agent=item["agent"], host=host),
+                "icon": icon_path,
                 "request": body,
                 "reason": copy["secret_list_reason"].format(host=host),
                 "hint": copy["hint"],
@@ -659,9 +695,11 @@ class Gate:
                 "timeout_seconds": DIALOG_TIMEOUT,
             }
         else:
-            title_tpl = copy["title"] if item["agent"] else copy["title_without_agent"]
+            sub_tpl = copy["subtitle"] if has_agent else copy["subtitle_without_agent"]
             prompt = {
-                "title": title_tpl.format(agent=item["agent"], host=host),
+                "title": title,
+                "subtitle": sub_tpl.format(agent=item["agent"], host=host),
+                "icon": icon_path,
                 "request": item["request"],
                 # macOS shows this as "<program> is trying to <reason>".
                 "reason": copy["reason"].format(host=host),
@@ -1155,6 +1193,7 @@ def main():
         secret_service=args.secret_service,
         secret_env_file=secret_env_file,
         ensure_helper=ensure_helper,
+        icon=args.icon,
     )
     threading.Thread(target=gate.run, daemon=True).start()
     servers = [threading.Thread(target=serve, args=(gate, *split_listen(listen)), daemon=True) for listen in args.listen]

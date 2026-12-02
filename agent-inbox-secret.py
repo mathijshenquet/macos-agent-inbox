@@ -216,6 +216,20 @@ def cmd_run(args):
         fail(f"failed to execute {command[0]}: {err}")
 
 
+def _print_secret_items(data: dict | list, as_json: bool):
+    if isinstance(data, dict):
+        items = data.get("items") or [{"name": n} for n in (data.get("names") or [])]
+    else:
+        items = [e if isinstance(e, dict) else {"name": e} for e in data]
+    if as_json:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return
+    for item in items:
+        name = item["name"]
+        desc = item.get("description")
+        print(f"{name}\t{desc}" if desc else name)
+
+
 def cmd_list(args):
     base_url = resolve_base_url(args.url)
     status, data = http_json(f"{base_url}/secrets", method="GET")
@@ -227,25 +241,20 @@ def cmd_list(args):
             payload["reason"] = args.reason
         req_status, req_data = http_json(f"{base_url}/secrets/list-access", method="POST", body=payload)
         if req_status == 200 and isinstance(req_data.get("names"), list):
-            names = req_data["names"]
+            result_data = req_data
         elif req_status == 202:
-            result = poll_secret_request(base_url, req_data["poll"])
-            if result.get("state") != "approved":
-                fail(f"list-access request ended with state: {result.get('state')}")
-            names = result.get("names") or []
+            result_data = poll_secret_request(base_url, req_data["poll"])
+            if result_data.get("state") != "approved":
+                fail(f"list-access request ended with state: {result_data.get('state')}")
         elif req_status == 429:
             fail(f"rate limited: {req_data.get('error')} (retry_after={req_data.get('retry_after')}s)")
         else:
             fail(f"list-access rejected ({req_status}): {req_data.get('error', req_data)}")
     elif status == 200:
-        names = data.get("names") or []
+        result_data = data
     else:
         fail(f"list failed ({status}): {data.get('error', data)}")
-    if args.json:
-        print(json.dumps(names))
-    else:
-        for name in names:
-            print(name)
+    _print_secret_items(result_data, args.json)
 
 
 def _escape_req_string(value: str) -> str:
@@ -388,7 +397,10 @@ def cmd_set(args):
                 payload = payload[:-1]
         if not payload:
             fail("secret value on stdin cannot be empty")
-    res = subprocess.run([str(helper), "keychain", "set", service, args.name], input=payload)
+    cmd = [str(helper), "keychain", "set", service, args.name]
+    if args.description is not None:
+        cmd += ["--description", args.description]
+    res = subprocess.run(cmd, input=payload)
     if res.returncode != 0:
         sys.exit(res.returncode)
     print(f"stored '{args.name}' in Keychain service '{service}'")
@@ -409,12 +421,8 @@ def cmd_local_list(args):
     res = subprocess.run([str(helper), "keychain", "list", service], capture_output=True, text=True)
     if res.returncode != 0:
         fail(res.stderr.strip() or f"keychain list failed ({res.returncode})")
-    names = json.loads(res.stdout or "[]")
-    if args.json:
-        print(json.dumps(names))
-    else:
-        for name in names:
-            print(name)
+    items = json.loads(res.stdout or "[]")
+    _print_secret_items(items, args.json)
 
 
 def cmd_list_allowed(args):
@@ -474,7 +482,7 @@ def main():
 
     p_get = sub.add_parser("get", help="Request one or more secrets via Touch ID approval")
     p_get.add_argument("names", nargs="+", help="Secret name(s)")
-    p_get.add_argument("--reason", required=True, help="Why you need the secret(s) (shown in Touch ID dialog)")
+    p_get.add_argument("--reason", required=True, help="Short first-person request shown in the Touch ID dialog (e.g. 'I want to start a training run and log metrics to W&B.')")
     p_get.add_argument("--agent", default="", help="Caller identifier (e.g. 'claude-code (repo)')")
     p_get.add_argument("--reply-to", default="", help="Optional hc terminal (machine/t7) for denial notices")
     p_get.add_argument("--json", action="store_true", help="Output JSON object even for a single secret")
@@ -483,7 +491,7 @@ def main():
 
     p_run = sub.add_parser("run", help="Inject approved secrets as env vars and exec a command")
     p_run.add_argument("--env", action="append", default=[], metavar="VAR=SECRET", help="Inject SECRET as env var VAR (repeatable)")
-    p_run.add_argument("--reason", required=True, help="Why the command needs these secret(s)")
+    p_run.add_argument("--reason", required=True, help="Short first-person request shown in the Touch ID dialog (e.g. 'I want to start a training run and log metrics to W&B.')")
     p_run.add_argument("--agent", default="", help="Caller identifier")
     p_run.add_argument("--reply-to", default="", help="Optional hc terminal for denial notices")
     p_run.add_argument("--url", default=None, help="agent-inbox base URL (or AGENT_INBOX_URL)")
@@ -499,6 +507,7 @@ def main():
 
     p_set = sub.add_parser("set", help="Store or update a secret in macOS Keychain (local Mac only)")
     p_set.add_argument("name", help="Secret name")
+    p_set.add_argument("-d", "--description", default=None, help="Short description shown in the Touch ID dialog (stored in Keychain comment)")
     p_set.add_argument("--trim", action="store_true", help="Strip one trailing newline when reading from stdin")
     add_local_args(p_set)
     p_set.set_defaults(func=cmd_set)

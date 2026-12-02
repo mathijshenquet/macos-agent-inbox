@@ -26,7 +26,7 @@ Do not use the inbox for work you can do yourself or that can wait for the owner
 When a command needs an API key or credential held on the owner's Mac, prefer `agent-inbox-secret run` so the secret is injected into the subprocess environment in memory without touching disk:
 
 ```sh
-agent-inbox-secret run --env WANDB_API_KEY=wandb-api-key --agent "<your role>" --reason "<why>" -- <command...>
+agent-inbox-secret run --env WANDB_API_KEY=wandb-api-key --agent "<your role (repo)>" --reason "I want to start a training sweep for exp-042 and log metrics to W&B." -- <command...>
 ```
 
-Batch multiple secrets into a single `--env` invocation so the owner only approves once. To discover available secret names on this machine, run `agent-inbox-secret list` (asks the owner for a one-time per-host approval). Never echo, log, or write fetched secret values to files or transcripts.
+Write `--reason` as a short, natural first-person sentence explaining what you want to do (it is shown verbatim in the approval dialog under your agent name). Batch multiple secrets into a single `--env` invocation so the owner only approves once. To discover available secret names on this machine, run `agent-inbox-secret list` (asks the owner for a one-time per-host approval). Never echo, log, or write fetched secret values to files or transcripts.

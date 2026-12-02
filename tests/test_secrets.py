@@ -244,10 +244,14 @@ class SecretsGateTest(unittest.TestCase):
 
         # Subsequent GET /secrets AND POST /secrets/list-access succeed without prompting.
         before = len(self.prompts())
-        self.assertEqual(self.gate.get_secret_list("127.0.0.1", "box"), (200, {"names": ["near-ai-api-key", "wandb-api-key"]}))
+        expected_items = [{"name": "near-ai-api-key"}, {"name": "wandb-api-key"}]
+        self.assertEqual(
+            self.gate.get_secret_list("127.0.0.1", "box"),
+            (200, {"names": ["near-ai-api-key", "wandb-api-key"], "items": expected_items}),
+        )
         self.assertEqual(
             self.gate.submit_secret_list_access("127.0.0.1", "box", {}),
-            (200, {"state": "approved", "names": ["near-ai-api-key", "wandb-api-key"]}),
+            (200, {"state": "approved", "names": ["near-ai-api-key", "wandb-api-key"], "items": expected_items}),
         )
         self.assertEqual(len(self.prompts()), before)
 
@@ -450,7 +454,9 @@ class SecretsHttpAndCliTest(unittest.TestCase):
         # 2. HTTP GET /secrets has Cache-Control: no-store.
         with urllib.request.urlopen(f"{self.url}/secrets") as resp:
             self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
-            self.assertEqual(json.loads(resp.read()), {"names": ["other-key", "wandb-api-key"]})
+            body = json.loads(resp.read())
+            self.assertEqual(body["names"], ["other-key", "wandb-api-key"])
+            self.assertEqual(body["items"], [{"name": "other-key"}, {"name": "wandb-api-key"}])
 
         # 3. get fetches single secret raw value.
         res = self.run_cli("get", "wandb-api-key", "--reason", "check value", "--url", self.url)

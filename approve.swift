@@ -55,7 +55,7 @@ func requireTouchIDSync(reason: String) -> Bool {
     return approved
 }
 
-func keychainList(service: String) -> [String] {
+func keychainList(service: String) -> [[String: String]] {
     SecKeychainSetUserInteractionAllowed(false)
     let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
@@ -72,8 +72,44 @@ func keychainList(service: String) -> [String] {
         stderr("keychain list failed: \(status) \(SecCopyErrorMessageString(status, nil) ?? "" as CFString)\n")
         exit(1)
     }
-    let names = items.compactMap { $0[kSecAttrAccount as String] as? String }
-    return Array(Set(names)).sorted()
+    var byName: [String: String] = [:]
+    for item in items {
+        guard let name = item[kSecAttrAccount as String] as? String else { continue }
+        let desc = (item[kSecAttrComment as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        byName[name] = desc
+    }
+    return byName.keys.sorted().map { name in
+        var entry: [String: String] = ["name": name]
+        if let desc = byName[name], !desc.isEmpty {
+            entry["description"] = desc
+        }
+        return entry
+    }
+}
+
+func keychainDescriptions(service: String, names: [String]) -> [String: String] {
+    SecKeychainSetUserInteractionAllowed(false)
+    var out: [String: String] = [:]
+    for name in names {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: name,
+            kSecReturnAttributes as String: true,
+        ]
+        var ref: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &ref)
+        if status == errSecSuccess,
+           let attrs = ref as? [String: Any],
+           let comment = attrs[kSecAttrComment as String] as? String
+        {
+            let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                out[name] = trimmed
+            }
+        }
+    }
+    return out
 }
 
 func keychainRead(service: String, names: [String]) -> ([String: String], [String]) {
@@ -102,7 +138,7 @@ func keychainRead(service: String, names: [String]) -> ([String: String], [Strin
     return (found, missing)
 }
 
-func keychainSet(service: String, name: String, value: Data) {
+func keychainSet(service: String, name: String, value: Data, description: String?) {
     guard String(data: value, encoding: .utf8) != nil else {
         stderr("secret value must be valid UTF-8\n")
         exit(64)
@@ -127,19 +163,25 @@ func keychainSet(service: String, name: String, value: Data) {
         kSecAttrService as String: service,
         kSecAttrAccount as String: name,
     ]
-    let addQuery: [String: Any] = [
+    var addQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
         kSecAttrAccount as String: name,
         kSecValueData as String: value,
         kSecAttrAccess as String: itemAccess,
     ]
+    if let desc = description {
+        addQuery[kSecAttrComment as String] = desc
+    }
     let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
     if addStatus == errSecDuplicateItem {
-        let updateAttrs: [String: Any] = [
+        var updateAttrs: [String: Any] = [
             kSecValueData as String: value,
             kSecAttrAccess as String: itemAccess,
         ]
+        if let desc = description {
+            updateAttrs[kSecAttrComment as String] = desc
+        }
         let updStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
         guard updStatus == errSecSuccess else {
             stderr("keychain update failed: \(updStatus) \(SecCopyErrorMessageString(updStatus, nil) ?? "" as CFString)\n")
@@ -204,13 +246,18 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "keychain" {
         stdoutJSON(keychainList(service: service))
         exit(0)
     case "set":
-        guard args.count == 3, validKeychainToken(args[2]) else { exit(64) }
+        guard (args.count == 3 || (args.count == 5 && args[3] == "--description")), validKeychainToken(args[2]) else { exit(64) }
+        let desc: String? = args.count == 5 ? args[4] : nil
+        if let d = desc, d.count > 240 || d.unicodeScalars.contains(where: isUnsafeScalar) {
+            stderr("invalid description\n")
+            exit(64)
+        }
         let value = FileHandle.standardInput.readDataToEndOfFile()
         guard !value.isEmpty else {
             stderr("secret value on stdin must not be empty\n")
             exit(64)
         }
-        keychainSet(service: service, name: args[2], value: value)
+        keychainSet(service: service, name: args[2], value: value, description: desc)
         exit(0)
     case "rm":
         guard args.count == 3, validKeychainToken(args[2]) else { exit(64) }
@@ -224,6 +271,8 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "keychain" {
 
 struct Prompt: Decodable {
     let title: String
+    let subtitle: String?
+    let icon: String?
     let request: String
     let reason: String
     let hint: String
@@ -231,6 +280,7 @@ struct Prompt: Decodable {
     let timeout_seconds: Double
     let secrets: [String]?
     let secrets_label: String?
+    let secret_descriptions: [String: String]?
     let keychain_service: String?
 }
 
@@ -349,34 +399,140 @@ approval.widthAnchor.constraint(equalToConstant: width).isActive = true
 let stack = NSStackView()
 stack.orientation = .vertical
 stack.alignment = .leading
-stack.spacing = 10
-stack.addArrangedSubview(label(prompt.title, size: 15, weight: .semibold))
+stack.spacing = 12
 
-// Whenever secrets are requested, render their exact names directly from requestedSecrets
-// so no caller can hide which Keychain items will be read on approval.
-if !requestedSecrets.isEmpty {
-    let baseHeader = prompt.secrets_label ?? "Secrets"
-    let header = prompt.keychain_service.map { "\(baseHeader) (\($0))" } ?? baseHeader
-    let secretStack = NSStackView()
-    secretStack.orientation = .vertical
-    secretStack.alignment = .leading
-    secretStack.spacing = 4
-    secretStack.addArrangedSubview(label(header, size: 11, weight: .semibold, color: .secondaryLabelColor))
-    let namesField = NSTextField(wrappingLabelWithString: requestedSecrets.joined(separator: "\n"))
-    namesField.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
-    namesField.textColor = .labelColor
-    namesField.isSelectable = true
-    namesField.preferredMaxLayoutWidth = width - 24
-    secretStack.addArrangedSubview(namesField)
-    stack.addArrangedSubview(boxed(
-        secretStack,
-        fill: NSColor.systemOrange.withAlphaComponent(0.10),
-        border: NSColor.systemOrange.withAlphaComponent(0.45)
-    ))
+// Clean macOS-style header: agent-inbox icon on the left, short title + sender subtitle on the right.
+let headerIcon: NSImage? = prompt.icon.flatMap { NSImage(contentsOfFile: $0) }
+let headerTextWidth = headerIcon != nil ? width - 48 : width
+let titleField = label(prompt.title, size: 15, weight: .semibold)
+titleField.preferredMaxLayoutWidth = headerTextWidth
+
+let headerTextStack = NSStackView()
+headerTextStack.orientation = .vertical
+headerTextStack.alignment = .leading
+headerTextStack.spacing = 2
+headerTextStack.addArrangedSubview(titleField)
+if let sub = prompt.subtitle, !sub.isEmpty {
+    let subField = label(sub, size: 12, color: .secondaryLabelColor)
+    subField.preferredMaxLayoutWidth = headerTextWidth
+    headerTextStack.addArrangedSubview(subField)
+}
+
+if let iconImg = headerIcon {
+    let headerRow = NSStackView()
+    headerRow.orientation = .horizontal
+    headerRow.alignment = .centerY
+    headerRow.spacing = 12
+    let iconView = NSImageView(image: iconImg)
+    iconView.imageScaling = .scaleProportionallyUpOrDown
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        iconView.widthAnchor.constraint(equalToConstant: 36),
+        iconView.heightAnchor.constraint(equalToConstant: 36),
+    ])
+    headerRow.addArrangedSubview(iconView)
+    headerRow.addArrangedSubview(headerTextStack)
+    stack.addArrangedSubview(headerRow)
+} else {
+    stack.addArrangedSubview(headerTextStack)
 }
 
 stack.addArrangedSubview(requestBox)
-stack.setCustomSpacing(18, after: requestBox)
+
+// Whenever secrets are requested, render their exact names directly from requestedSecrets
+// as a clean native list with key icons aligned to each name's center and owner-authored
+// descriptions (from Keychain kSecAttrComment when keychain_service is set).
+if !requestedSecrets.isEmpty {
+    stack.setCustomSpacing(14, after: requestBox)
+    let headerText = prompt.secrets_label ?? "This grants access to:"
+    let headerField = label(headerText, size: 11, weight: .semibold, color: .secondaryLabelColor)
+    stack.addArrangedSubview(headerField)
+    stack.setCustomSpacing(8, after: headerField)
+
+    var descriptions = prompt.secret_descriptions ?? [:]
+    if let service = prompt.keychain_service {
+        for (name, desc) in keychainDescriptions(service: service, names: requestedSecrets) {
+            descriptions[name] = desc
+        }
+    }
+
+    let listStack = NSStackView()
+    listStack.orientation = .vertical
+    listStack.alignment = .leading
+    listStack.spacing = 9
+    listStack.translatesAutoresizingMaskIntoConstraints = false
+    listStack.widthAnchor.constraint(equalToConstant: width).isActive = true
+
+    let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+    let keySymbol = (NSImage(systemSymbolName: "key.horizontal.fill", accessibilityDescription: nil)
+        ?? NSImage(systemSymbolName: "key.fill", accessibilityDescription: nil))?
+        .withSymbolConfiguration(symbolConfig)
+
+    let iconWidth: CGFloat = 18
+    let iconGap: CGFloat = 8
+    let textWidth = width - iconWidth - iconGap
+
+    for name in requestedSecrets {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: width).isActive = true
+
+        let iconView = NSImageView()
+        if let keySymbol {
+            iconView.image = keySymbol
+        }
+        iconView.imageAlignment = .alignCenter
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = .systemOrange
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(iconView)
+
+        let nameField = NSTextField(wrappingLabelWithString: name)
+        nameField.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        nameField.textColor = .labelColor
+        nameField.isSelectable = true
+        nameField.preferredMaxLayoutWidth = textWidth
+        nameField.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(nameField)
+
+        var constraints: [NSLayoutConstraint] = [
+            iconView.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: iconWidth),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+            iconView.centerYAnchor.constraint(equalTo: nameField.centerYAnchor),
+            nameField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: iconGap),
+            nameField.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor),
+            nameField.topAnchor.constraint(equalTo: row.topAnchor),
+        ]
+
+        if let desc = descriptions[name], !desc.isEmpty {
+            let descField = NSTextField(wrappingLabelWithString: desc)
+            descField.font = .systemFont(ofSize: 11.5, weight: .regular)
+            descField.textColor = .secondaryLabelColor
+            descField.isSelectable = true
+            descField.preferredMaxLayoutWidth = textWidth
+            descField.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(descField)
+            constraints += [
+                descField.leadingAnchor.constraint(equalTo: nameField.leadingAnchor),
+                descField.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor),
+                descField.topAnchor.constraint(equalTo: nameField.bottomAnchor, constant: 2),
+                descField.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            ]
+        } else {
+            constraints.append(nameField.bottomAnchor.constraint(equalTo: row.bottomAnchor))
+        }
+
+        NSLayoutConstraint.activate(constraints)
+        listStack.addArrangedSubview(row)
+    }
+
+    stack.addArrangedSubview(listStack)
+    stack.setCustomSpacing(18, after: listStack)
+} else {
+    stack.setCustomSpacing(18, after: requestBox)
+}
+
 stack.addArrangedSubview(approval)
 stack.translatesAutoresizingMaskIntoConstraints = false
 
