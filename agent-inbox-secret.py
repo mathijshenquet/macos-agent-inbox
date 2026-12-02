@@ -1,0 +1,398 @@
+"""agent-inbox-secret: request Touch-ID-approved secrets from agent-inbox, or manage local Keychain secrets.
+
+Agent commands (Linux & macOS):
+  agent-inbox-secret get <name...> --reason "..." [--agent "..."] [--json] [--url URL]
+  agent-inbox-secret run --env VAR=name [--env VAR2=name2] --reason "..." -- <command...>
+  agent-inbox-secret list [--reason "..."] [--agent "..."] [--json] [--url URL]
+
+Owner commands (macOS):
+  agent-inbox-secret set <name> [--trim]
+  agent-inbox-secret rm <name>
+  agent-inbox-secret local-list
+  agent-inbox-secret list-allowed
+  agent-inbox-secret revoke-list <host>
+"""
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_IDENTIFIER = "nl.mthq.agent-inbox"
+LIST_ALLOW_FILE = "secret-list-allow.json"
+POLL_INTERVAL = 1.0
+
+
+def fail(msg: str, code: int = 1):
+    print(f"agent-inbox-secret: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def probe_url(url: str, timeout: float = 0.4) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_base_url(explicit: str | None) -> str:
+    if explicit:
+        return explicit.rstrip("/")
+    env_url = os.environ.get("AGENT_INBOX_URL", "").strip()
+    if env_url:
+        # Comma-separated candidates allow e.g. local/tunnel first, tailnet second.
+        candidates = [u.strip().rstrip("/") for u in env_url.split(",") if u.strip()]
+        if len(candidates) == 1:
+            return candidates[0]
+        for candidate in candidates:
+            if probe_url(candidate):
+                return candidate
+        return candidates[0]
+    return "http://127.0.0.1:8740"
+
+
+def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: float = 30.0) -> tuple[int, dict]:
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except ValueError:
+            parsed = {"error": raw.strip() or str(err)}
+        return err.code, parsed
+    except urllib.error.URLError as err:
+        fail(f"cannot reach {url}: {err.reason}")
+        raise AssertionError("unreachable")
+
+
+def poll_secret_request(base_url: str, poll_path: str) -> dict:
+    url = f"{base_url}{poll_path}"
+    while True:
+        status, data = http_json(url, method="GET")
+        if status != 200:
+            fail(f"poll failed ({status}): {data.get('error', data)}")
+        state = data.get("state")
+        if state in ("queued", "asking"):
+            time.sleep(POLL_INTERVAL)
+            continue
+        return data
+
+
+def request_secrets(base_url: str, names: list[str], reason: str, agent: str, reply_to: str) -> dict[str, str]:
+    payload: dict = {"names": names, "reason": reason}
+    if agent:
+        payload["agent"] = agent
+    if reply_to:
+        payload["reply_to"] = reply_to
+    status, data = http_json(f"{base_url}/secrets", method="POST", body=payload)
+    if status == 429:
+        retry = data.get("retry_after")
+        fail(f"rate limited: {data.get('error', 'try again later')} (retry_after={retry}s)")
+    if status != 202:
+        fail(f"request rejected ({status}): {data.get('error', data)}")
+    result = poll_secret_request(base_url, data["poll"])
+    state = result.get("state")
+    if state == "approved" and isinstance(result.get("secrets"), dict):
+        return result["secrets"]
+    if state == "missing":
+        fail(f"secret(s) not found in backend: {', '.join(result.get('missing') or [])}", code=44)
+    fail(f"secret request ended with state: {state}")
+    raise AssertionError("unreachable")
+
+
+def cmd_get(args):
+    base_url = resolve_base_url(args.url)
+    values = request_secrets(base_url, args.names, args.reason, args.agent, args.reply_to)
+    if args.json or len(args.names) > 1:
+        print(json.dumps(values))
+    else:
+        sys.stdout.write(values[args.names[0]])
+
+
+def cmd_run(args):
+    mappings: list[tuple[str, str]] = []
+    seen_vars: set[str] = set()
+    for spec in args.env:
+        if "=" not in spec:
+            fail(f"invalid --env '{spec}': expected VAR=secret-name")
+        var, name = spec.split("=", 1)
+        if not var or not name:
+            fail(f"invalid --env '{spec}': expected VAR=secret-name")
+        if var in seen_vars:
+            fail(f"duplicate environment variable '{var}'")
+        seen_vars.add(var)
+        mappings.append((var, name))
+    if not mappings:
+        fail("at least one --env VAR=secret-name is required")
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        fail("command after -- is required")
+    unique_names = list(dict.fromkeys(name for _, name in mappings))
+    base_url = resolve_base_url(args.url)
+    values = request_secrets(base_url, unique_names, args.reason, args.agent, args.reply_to)
+    env = dict(os.environ)
+    for var, name in mappings:
+        env[var] = values[name]
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError as err:
+        fail(f"failed to execute {command[0]}: {err}")
+
+
+def cmd_list(args):
+    base_url = resolve_base_url(args.url)
+    status, data = http_json(f"{base_url}/secrets", method="GET")
+    if status == 403:
+        payload: dict = {}
+        if args.agent:
+            payload["agent"] = args.agent
+        if args.reason:
+            payload["reason"] = args.reason
+        req_status, req_data = http_json(f"{base_url}/secrets/list-access", method="POST", body=payload)
+        if req_status == 200 and isinstance(req_data.get("names"), list):
+            names = req_data["names"]
+        elif req_status == 202:
+            result = poll_secret_request(base_url, req_data["poll"])
+            if result.get("state") != "approved":
+                fail(f"list-access request ended with state: {result.get('state')}")
+            names = result.get("names") or []
+        elif req_status == 429:
+            fail(f"rate limited: {req_data.get('error')} (retry_after={req_data.get('retry_after')}s)")
+        else:
+            fail(f"list-access rejected ({req_status}): {req_data.get('error', req_data)}")
+    elif status == 200:
+        names = data.get("names") or []
+    else:
+        fail(f"list failed ({status}): {data.get('error', data)}")
+    if args.json:
+        print(json.dumps(names))
+    else:
+        for name in names:
+            print(name)
+
+
+def ensure_local_helper(args) -> Path:
+    src_dir = Path(args.src or os.environ.get("AGENT_INBOX_SRC") or str(HERE))
+    source = src_dir / "approve.swift"
+    if not source.exists():
+        fail(f"approve.swift not found in {src_dir}")
+    cache = Path(args.cache or os.environ.get("AGENT_INBOX_CACHE") or str(Path.home() / ".cache" / "agent-inbox"))
+    sign_identity = args.sign_identity if args.sign_identity is not None else os.environ.get("AGENT_INBOX_SIGN_IDENTITY") or None
+    identifier = args.sign_identifier or os.environ.get("AGENT_INBOX_SIGN_IDENTIFIER") or DEFAULT_IDENTIFIER
+
+    hasher = hashlib.sha256(source.read_bytes())
+    hasher.update(b"\0")
+    hasher.update((sign_identity or "").encode())
+    hasher.update(b"\0")
+    hasher.update(identifier.encode())
+    digest = hasher.hexdigest()[:12]
+    helper = cache / digest / "agent-inbox"
+
+    needs_build = not helper.exists()
+    if not needs_build and sign_identity:
+        verify = subprocess.run(["codesign", "--verify", "--strict", str(helper)], capture_output=True)
+        if verify.returncode != 0:
+            needs_build = True
+    if needs_build:
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        tmp = helper.with_suffix(".tmp")
+        subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
+        if sign_identity:
+            subprocess.run(
+                [
+                    "codesign",
+                    "--force",
+                    "--options",
+                    "runtime",
+                    "--identifier",
+                    identifier,
+                    "--sign",
+                    sign_identity,
+                    str(tmp),
+                ],
+                check=True,
+            )
+        tmp.replace(helper)
+    return helper
+
+
+def secret_service(args) -> str:
+    return args.service or os.environ.get("AGENT_INBOX_SECRET_SERVICE") or "agent-inbox"
+
+
+def inbox_dir(args) -> Path:
+    return Path(args.inbox or os.environ.get("AGENT_INBOX_INBOX") or str(Path.home() / "inbox"))
+
+
+def cmd_set(args):
+    helper = ensure_local_helper(args)
+    service = secret_service(args)
+    if sys.stdin.isatty():
+        raw = getpass.getpass(f"Secret value for '{args.name}': ")
+        if not raw:
+            fail("secret value cannot be empty")
+        payload = raw.encode("utf-8")
+    else:
+        payload = sys.stdin.buffer.read()
+        if args.trim:
+            if payload.endswith(b"\r\n"):
+                payload = payload[:-2]
+            elif payload.endswith(b"\n"):
+                payload = payload[:-1]
+        if not payload:
+            fail("secret value on stdin cannot be empty")
+    res = subprocess.run([str(helper), "keychain", "set", service, args.name], input=payload)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    print(f"stored '{args.name}' in Keychain service '{service}'")
+
+
+def cmd_rm(args):
+    helper = ensure_local_helper(args)
+    service = secret_service(args)
+    res = subprocess.run([str(helper), "keychain", "rm", service, args.name])
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    print(f"removed '{args.name}' from Keychain service '{service}'")
+
+
+def cmd_local_list(args):
+    helper = ensure_local_helper(args)
+    service = secret_service(args)
+    res = subprocess.run([str(helper), "keychain", "list", service], capture_output=True, text=True)
+    if res.returncode != 0:
+        fail(res.stderr.strip() or f"keychain list failed ({res.returncode})")
+    names = json.loads(res.stdout or "[]")
+    if args.json:
+        print(json.dumps(names))
+    else:
+        for name in names:
+            print(name)
+
+
+def cmd_list_allowed(args):
+    path = inbox_dir(args) / LIST_ALLOW_FILE
+    if not path.exists():
+        print("[]" if args.json else "(no hosts authorized to list secrets)")
+        return
+    data = json.loads(path.read_text())
+    if args.json:
+        print(json.dumps(data, indent=2, sort_keys=True))
+    else:
+        for host, meta in sorted(data.items()):
+            print(f"{host}\t(approved {meta.get('approved_at', '?')})")
+
+
+def cmd_revoke_list(args):
+    inbox = inbox_dir(args)
+    path = inbox / LIST_ALLOW_FILE
+    if not path.exists():
+        fail(f"host '{args.host}' is not in {path}")
+    data = json.loads(path.read_text())
+    if args.host not in data:
+        fail(f"host '{args.host}' is not in {path}")
+    del data[args.host]
+    path.write_text(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    if (inbox / ".git").exists():
+        subprocess.run(["git", "-C", str(inbox), "add", LIST_ALLOW_FILE], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(inbox), "commit", "-q", "-m", f"revoke secret list: {args.host}"], check=True, capture_output=True)
+    print(f"revoked secret list access for '{args.host}'")
+
+
+def add_local_args(sub):
+    sub.add_argument("--service", default=None, help="Keychain service name (default: agent-inbox)")
+    sub.add_argument("--src", default=None, help="Directory containing approve.swift")
+    sub.add_argument("--cache", default=None, help="Helper cache directory")
+    sub.add_argument("--sign-identity", default=None, help="macOS codesign identity")
+    sub.add_argument("--sign-identifier", default=None, help="macOS codesign identifier")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agent-inbox-secret")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_get = sub.add_parser("get", help="Request one or more secrets via Touch ID approval")
+    p_get.add_argument("names", nargs="+", help="Secret name(s)")
+    p_get.add_argument("--reason", required=True, help="Why you need the secret(s) (shown in Touch ID dialog)")
+    p_get.add_argument("--agent", default="", help="Caller identifier (e.g. 'claude-code (repo)')")
+    p_get.add_argument("--reply-to", default="", help="Optional hc terminal (machine/t7) for denial notices")
+    p_get.add_argument("--json", action="store_true", help="Output JSON object even for a single secret")
+    p_get.add_argument("--url", default=None, help="agent-inbox base URL (or AGENT_INBOX_URL)")
+    p_get.set_defaults(func=cmd_get)
+
+    p_run = sub.add_parser("run", help="Inject approved secrets as env vars and exec a command")
+    p_run.add_argument("--env", action="append", default=[], metavar="VAR=SECRET", help="Inject SECRET as env var VAR (repeatable)")
+    p_run.add_argument("--reason", required=True, help="Why the command needs these secret(s)")
+    p_run.add_argument("--agent", default="", help="Caller identifier")
+    p_run.add_argument("--reply-to", default="", help="Optional hc terminal for denial notices")
+    p_run.add_argument("--url", default=None, help="agent-inbox base URL (or AGENT_INBOX_URL)")
+    p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to exec (precede with --)")
+    p_run.set_defaults(func=cmd_run)
+
+    p_list = sub.add_parser("list", help="List available secret names (requests one-time host approval if needed)")
+    p_list.add_argument("--reason", default="", help="Optional reason shown if host needs one-time approval")
+    p_list.add_argument("--agent", default="", help="Caller identifier")
+    p_list.add_argument("--json", action="store_true", help="Output JSON array")
+    p_list.add_argument("--url", default=None, help="agent-inbox base URL (or AGENT_INBOX_URL)")
+    p_list.set_defaults(func=cmd_list)
+
+    p_set = sub.add_parser("set", help="Store or update a secret in macOS Keychain (local Mac only)")
+    p_set.add_argument("name", help="Secret name")
+    p_set.add_argument("--trim", action="store_true", help="Strip one trailing newline when reading from stdin")
+    add_local_args(p_set)
+    p_set.set_defaults(func=cmd_set)
+
+    p_rm = sub.add_parser("rm", help="Delete a secret from macOS Keychain (local Mac only)")
+    p_rm.add_argument("name", help="Secret name")
+    add_local_args(p_rm)
+    p_rm.set_defaults(func=cmd_rm)
+
+    p_llist = sub.add_parser("local-list", help="List secret names directly from macOS Keychain (local Mac only)")
+    p_llist.add_argument("--json", action="store_true")
+    add_local_args(p_llist)
+    p_llist.set_defaults(func=cmd_local_list)
+
+    p_allowed = sub.add_parser("list-allowed", help="Show hosts authorized to list secret names (local Mac only)")
+    p_allowed.add_argument("--inbox", default=None)
+    p_allowed.add_argument("--json", action="store_true")
+    p_allowed.set_defaults(func=cmd_list_allowed)
+
+    p_revoke = sub.add_parser("revoke-list", help="Revoke a host's permission to list secret names (local Mac only)")
+    p_revoke.add_argument("host", help="Host name as shown in list-allowed")
+    p_revoke.add_argument("--inbox", default=None)
+    p_revoke.set_defaults(func=cmd_revoke_list)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

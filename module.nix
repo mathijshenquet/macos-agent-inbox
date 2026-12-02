@@ -13,12 +13,28 @@ let
     root = ./.;
     fileset = lib.fileset.unions [
       ./agent-inbox.py
+      ./agent-inbox-secret.py
       ./approve.swift
       ./copy.json
       ./icon.svg
       ./deliver
+      ./secrets
     ];
   };
+  localLabel = if cfg.language == "nl" then "deze Mac" else "this Mac";
+  secretCli = pkgs.writeShellScriptBin "agent-inbox-secret" ''
+    export AGENT_INBOX_SRC=${lib.escapeShellArg (toString src)}
+    export AGENT_INBOX_INBOX=${lib.escapeShellArg cfg.inbox}
+    export AGENT_INBOX_SECRET_SERVICE=${lib.escapeShellArg cfg.secrets.service}
+    export AGENT_INBOX_SIGN_IDENTIFIER=${lib.escapeShellArg cfg.secrets.signIdentifier}
+    ${lib.optionalString (cfg.secrets.signIdentity != null) ''
+      export AGENT_INBOX_SIGN_IDENTITY=${lib.escapeShellArg cfg.secrets.signIdentity}
+    ''}
+    ${lib.optionalString cfg.local ''
+      export AGENT_INBOX_URL="''${AGENT_INBOX_URL:-http://127.0.0.1:${toString cfg.port}}"
+    ''}
+    exec ${pkgs.python3}/bin/python3 -I ${src}/agent-inbox-secret.py "$@"
+  '';
 in
 {
   options.services.agent-inbox = {
@@ -26,12 +42,17 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 8740;
-      description = "Port on the tailnet address.";
+      description = "Port on the tailnet address (and loopback when local = true).";
     };
     tailnet = lib.mkOption {
       type = lib.types.bool;
       default = true;
       description = "Listen on this Mac's tailnet address, naming senders with `tailscale whois`.";
+    };
+    local = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Also listen on 127.0.0.1:<port> so local agents on this Mac can reach agent-inbox even offline.";
     };
     inbox = lib.mkOption {
       type = lib.types.str;
@@ -57,6 +78,30 @@ in
       default = "en";
       description = "Language of the dialog and the hand-off message.";
     };
+    secrets = {
+      enable = lib.mkEnableOption "Touch ID gated /secrets broker endpoints";
+      backend = lib.mkOption {
+        type = lib.types.str;
+        default = "keychain";
+        description = "Secret backend: `keychain` (macOS Keychain via Touch ID helper), `1password`, or an executable path.";
+      };
+      service = lib.mkOption {
+        type = lib.types.str;
+        default = "agent-inbox";
+        description = "Keychain service name (for `keychain`) or 1Password vault name (for `1password`).";
+      };
+      signIdentity = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "Developer ID Application: Your Name (TEAMID)";
+        description = "macOS codesign identity for the Touch ID/Keychain helper so Keychain ACLs bind only to this binary across rebuilds.";
+      };
+      signIdentifier = lib.mkOption {
+        type = lib.types.str;
+        default = "nl.mthq.agent-inbox";
+        description = "Bundle identifier embedded when signing the helper.";
+      };
+    };
     path = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [
@@ -69,7 +114,7 @@ in
         "/usr/bin"
         "/bin"
       ];
-      description = "PATH for the agent: where git, tailscale, swiftc (Xcode), hc and claude are found.";
+      description = "PATH for the agent: where git, tailscale, swiftc (Xcode), codesign, hc and claude are found.";
     };
     tunnels = lib.mkOption {
       default = { };
@@ -106,7 +151,16 @@ in
         assertion = pkgs.stdenv.hostPlatform.isDarwin;
         message = "agent-inbox needs macOS (Touch ID).";
       }
+      {
+        assertion =
+          !cfg.local
+          || !(lib.any (tunnel: tunnel.localPort == cfg.port) (lib.attrValues cfg.tunnels));
+        message = "services.agent-inbox.local uses 127.0.0.1:<port>, which collides with a tunnel's localPort.";
+      }
     ];
+
+    home.packages = lib.optional cfg.secrets.enable secretCli;
+
     launchd.agents = {
       agent-inbox = {
         enable = true;
@@ -133,6 +187,24 @@ in
             cfg.model
           ]
           ++ lib.optional (!cfg.tailnet) "--no-tailnet"
+          ++ lib.optionals cfg.local [
+            "--listen"
+            "127.0.0.1:${toString cfg.port}=${localLabel}"
+          ]
+          ++ lib.optionals cfg.secrets.enable (
+            [
+              "--secret-backend"
+              cfg.secrets.backend
+              "--secret-service"
+              cfg.secrets.service
+              "--sign-identifier"
+              cfg.secrets.signIdentifier
+            ]
+            ++ lib.optionals (cfg.secrets.signIdentity != null) [
+              "--sign-identity"
+              cfg.secrets.signIdentity
+            ]
+          )
           ++ lib.concatLists (
             lib.mapAttrsToList (_: tunnel: [
               "--listen"
