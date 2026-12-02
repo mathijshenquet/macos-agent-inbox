@@ -17,4 +17,6 @@ Put `{"agent": "...", "request": "...", "details": "...", "reply_to": "..."}` in
 
 A `202` response returns `{"id": "...", "poll": "/requests/<id>"}`. Poll `GET http://<mac>:8740/requests/<id>` until `state` moves past `queued` and `asking` to `approved`, `denied`, `expired`, or `failed`. On `429`, wait the number of seconds in `retry_after`.
 
+While an approved request is open (`"open": true` from the poll), you can answer the session's questions or add to the request with `POST http://<mac>:8740/requests/<id>/messages` and `{"message": "..."}` (at most 2000 characters). Stay inside what the owner approved; for anything beyond it, send a new request.
+
 Do not use the inbox for work you can do yourself or that can wait for the owner's next message. Never resubmit a denied or expired request unchanged; three consecutive denials lock this machine out for 10 minutes.

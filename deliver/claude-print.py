@@ -15,6 +15,8 @@ from pathlib import Path
 
 def main():
     folder, message = Path(sys.argv[1]), sys.argv[2]
+    if os.environ.get("AGENT_INBOX_EVENT") == "message":
+        sys.exit("claude-print takes no messages: a headless run has no conversation to add them to")
     claude = os.environ.get("AGENT_INBOX_CLAUDE", "claude")
     model = os.environ.get("AGENT_INBOX_MODEL")
     flags = ["--model", model] if model else []

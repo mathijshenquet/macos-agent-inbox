@@ -8,7 +8,8 @@ approved the request with Touch ID, so the session runs without permission promp
 runs on its own, so this keeps working with no terminal app open.
 
 When herdr-app has a space named like the inbox folder, the new terminal joins that space.
-AGENT_INBOX_CLAUDE overrides the claude command; AGENT_INBOX_MODEL, when set, is its --model.
+With AGENT_INBOX_EVENT=message it only sends to the live session (a message from the sender of
+an open request); it never starts one for a message. AGENT_INBOX_CLAUDE overrides the claude command; AGENT_INBOX_MODEL, when set, is its --model.
 """
 
 import json
@@ -41,6 +42,8 @@ def main():
     if session:
         hc("send", session, message)
         return
+    if os.environ.get("AGENT_INBOX_EVENT") == "message":
+        sys.exit("no live agent-inbox session for this message")
     labels = ["--label", LABEL]
     space = herdr_space(inbox.name)
     if space:

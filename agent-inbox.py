@@ -2,8 +2,11 @@
 
 POST /requests  {"request": "<what you read and approve, <= 400 chars>", "agent": "<optional>",
                  "details": "<optional>", "reply_to": "<optional hc terminal: machine/t7>"}  -> 202 {"id", "poll"}; 429 when it has to wait
-GET  /requests/<id>  -> {"id", "state"}: queued | asking | approved | denied | expired | failed
+GET  /requests/<id>  -> {"id", "state", "open"}: state queued | asking | approved | denied | expired | failed
                 (only for the sender that sent it)
+POST /requests/<id>/messages  {"message": "<= 2000 chars"}  -> 202; 409 once the conversation is closed
+                (only for the sender, only after approval: one message reaches the session as one turn,
+                headed with the sender and request, until the session closes the request or it idles)
 
 It listens on this Mac's tailnet address, where the sender is the tailnet node, and on any
 --listen ADDRESS:PORT=LABEL, where every request comes from LABEL: an ssh tunnel from a machine
@@ -38,6 +41,10 @@ COOLDOWN = 600
 QUEUE_MAX = 5
 DIALOG_TIMEOUT = 120
 CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+MESSAGE_MAX = 2000
+MESSAGES_MAX = 20
+MESSAGE_GAP = 5
+CONVERSATION_IDLE = 1800
 
 AGENT_MAX = 60
 # An hc terminal on another machine, never one on this Mac: "machine/t7" or "machine/name".
@@ -96,6 +103,9 @@ class Gate:
                 "details": details,
                 "reply_to": reply_to,
                 "state": "queued",
+                "host": None,
+                "messages": 0,
+                "last_activity": 0.0,
                 "received_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
             self.queue.append(id)
@@ -108,7 +118,48 @@ class Gate:
             item = self.requests.get(id)
             if not item or item["sender"] != sender:
                 return 404, {"error": "no such request from this sender"}
-            return 200, {"id": id, "state": item["state"]}
+            return 200, {"id": id, "state": item["state"], "open": self.is_open(item)}
+
+    def is_open(self, item: dict) -> bool:
+        return (
+            item["state"] == "approved"
+            and time.time() - item["last_activity"] < CONVERSATION_IDLE
+            and not (self.inbox / item["id"] / "closed").exists()
+        )
+
+    def message(self, sender: str, id: str, body: dict) -> tuple[int, dict]:
+        text = body.get("message")
+        if not isinstance(text, str) or not 0 < len(text.strip()) <= MESSAGE_MAX:
+            return 400, {"error": f"message: 1..{MESSAGE_MAX} characters"}
+        text = CONTROL.sub(" ", text.strip())
+        with self.lock:
+            item = self.requests.get(id)
+            if not item or item["sender"] != sender:
+                return 404, {"error": "no such request from this sender"}
+            if not self.is_open(item):
+                return 409, {"error": "the conversation on this request is closed; send a new request"}
+            if item["messages"] >= MESSAGES_MAX:
+                return 409, {"error": f"at most {MESSAGES_MAX} messages per request; send a new request"}
+            wait = item["last_activity"] + MESSAGE_GAP - time.time()
+            if wait > 0 and item["messages"]:
+                return 429, {"error": "one message every few seconds", "retry_after": int(wait) + 1}
+            item["messages"] += 1
+            item["last_activity"] = time.time()
+            number = item["messages"]
+        folder = self.inbox / id
+        (folder / "messages").mkdir(exist_ok=True)
+        (folder / "messages" / f"{number:03d}-agent.txt").write_text(text + "\n")
+        git(self.inbox, "add", id)
+        git(self.inbox, "commit", "-q", "-m", f"message {number}: {id} from {item['host']}")
+        turn = self.copy["message"].format(host=item["host"], id=id, message=text)
+        try:
+            subprocess.run([*self.deliver, str(folder), turn], check=True, capture_output=True, timeout=120,
+                           env={**os.environ, "AGENT_INBOX_EVENT": "message"})
+        except Exception as error:
+            log(f"could not deliver message {number} on {id}: {error!r}")
+            return 502, {"error": "the message is recorded but did not reach the session"}
+        log(f"message {number} on {id} from {item['host']}")
+        return 202, {"id": id, "message": number}
 
     def run(self):
         while True:
@@ -131,11 +182,13 @@ class Gate:
 
     def handle(self, item: dict):
         host = item["label"] or (whois(item["ip"]) if self.tailnet else item["ip"])
+        item["host"] = host
         item["state"] = self.ask(item, host)
         self.count(item)
         folder = self.record(item, host)
         log(f"{item['state']} {item['id']} from {host}")
         if item["state"] == "approved":
+            item["last_activity"] = time.time()
             self.dispatch(folder)
 
     def ask(self, item: dict, host: str) -> str:
@@ -260,8 +313,9 @@ def log(message: str):
 def serve(gate: Gate, address: str, port: int, label: str | None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            if self.path != "/requests":
-                return self.reply(404, {"error": "POST /requests"})
+            message = re.fullmatch(r"/requests/([0-9a-f-]+)/messages", self.path)
+            if self.path != "/requests" and not message:
+                return self.reply(404, {"error": "POST /requests or /requests/<id>/messages"})
             length = int(self.headers.get("Content-Length") or 0)
             if not 0 < length <= BODY_MAX:
                 return self.reply(413, {"error": f"body: 1..{BODY_MAX} bytes of JSON"})
@@ -271,6 +325,8 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
                 return self.reply(400, {"error": "body must be JSON"})
             if not isinstance(body, dict):
                 return self.reply(400, {"error": "body must be a JSON object"})
+            if message:
+                return self.reply(*gate.message(label or self.client_address[0], message[1], body))
             self.reply(*gate.submit(self.client_address[0], label, body))
 
         def do_GET(self):

@@ -145,7 +145,9 @@ Responses:
 - `400` / `413`: malformed JSON, failed field constraints, or body outside 1–32 KiB
 - `429`: `{"error": "...", "retry_after": 120}`
 
-`GET /requests/<id>` returns `200` with `{"id": "...", "state": "..."}` where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
+`POST /requests/<id>/messages` with `{"message": "..."}` (at most 2000 characters) talks to the session that took an approved request up, while the request is open. Each message reaches the session as one turn that starts with `[agent-inbox · <machine> · request <id>]:`, so everything in it is attributed to the sender and none of it to you. Only the original sender can write, at most 20 messages per request and one every 5 seconds. The conversation closes when the session runs `touch <folder>/closed`, or after 30 minutes without messages; then the endpoint answers `409`. Replies come back the way the request named (`reply_to` or the details). Messages need the `hc` deliverer and a live session; they are recorded in `messages/` in the request's folder.
+
+`GET /requests/<id>` returns `200` with `{"id": "...", "state": "...", "open": true|false}` where `state` is `queued`, `asking`, `approved`, `denied`, `expired`, or `failed`, or `404` if the request does not exist or belongs to a different sender.
 
 See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
 
@@ -156,6 +158,8 @@ On startup, `agent-inbox` initializes a git repository at the inbox path (defaul
 - `approved-request.txt` (when approved) or `request.txt` (when denied or expired): the exact `request` text.
 - `agent-details.txt`: the `details` text, created only when non-empty.
 - `approval.json`: `id`, `state`, `from` (`address`, `node`, `agent`, `reply_to`), `received_at`, and `decided_at`.
+- `messages/NNN-agent.txt`: each message from the sender during the conversation.
+- `closed`: written by the session when it is done; ends the conversation.
 - `session.txt`: output written by the `claude-print` deliverer (not committed).
 
 ## License
