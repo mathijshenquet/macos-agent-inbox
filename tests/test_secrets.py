@@ -312,6 +312,71 @@ class SecretsGateTest(unittest.TestCase):
         fake.chmod(0o755)
         self.assertFalse(agent_inbox.verify_helper(fake, sign_identity=None, identifier="nl.mthq.agent-inbox"))
 
+    def test_codesign_requirement_pins_apple_anchor_and_team_id(self):
+        req = agent_inbox._codesign_requirement(
+            "nl.mthq.agent-inbox",
+            "Developer ID Application: Mathijs Servaas Henquet (XJ8DAVZHVT)",
+        )
+        self.assertIn("anchor apple generic", req)
+        self.assertIn('certificate leaf[subject.OU] = "XJ8DAVZHVT"', req)
+        self.assertIn('identifier "nl.mthq.agent-inbox"', req)
+
+    def test_external_backend_preserves_crlf_and_cr_bytes(self):
+        backend = self.work / "crlf-backend.py"
+        backend.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "if sys.argv[1] == 'get':\n"
+            "    val = 'line1\\r\\nline2\\rline3:' + os.environ.get('BACKEND_ONLY_TOKEN', '')\n"
+            "    sys.stdout.buffer.write(val.encode('utf-8'))\n"
+        )
+        backend.chmod(0o755)
+        env_file = self.work / "backend.env"
+        env_file.write_text("# comment\nBACKEND_ONLY_TOKEN=scoped-secret\n")
+        gate = agent_inbox.Gate(
+            self.inbox,
+            self.helper,
+            [str(self.deliver)],
+            self.copy,
+            tailnet=False,
+            secret_backend=str(backend),
+            secret_env_file=env_file,
+        )
+        _, rep = gate.submit_secret("127.0.0.1", "box", {"name": "crlf", "reason": "check newlines"})
+        item = gate.requests[rep["id"]]
+        gate.queue.remove(rep["id"])
+        os.environ["APPROVE_CODE"] = "0"
+        gate.handle(item)
+        self.assertEqual(
+            gate.secret_status("box", rep["id"], poll_token(rep))[1]["secrets"],
+            {"crlf": "line1\r\nline2\rline3:scoped-secret"},
+        )
+
+    def test_deliver_env_strips_backend_credentials(self):
+        os.environ["OP_SERVICE_ACCOUNT_TOKEN"] = "ops_should_not_leak"
+        os.environ["OP_SESSION_myteam"] = "sess_should_not_leak"
+        os.environ["AGENT_INBOX_SECRET_SERVICE"] = "svc_should_not_leak"
+        try:
+            env = agent_inbox.deliver_env()
+            self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", env)
+            self.assertNotIn("OP_SESSION_myteam", env)
+            self.assertNotIn("AGENT_INBOX_SECRET_SERVICE", env)
+        finally:
+            os.environ.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
+            os.environ.pop("OP_SESSION_myteam", None)
+            os.environ.pop("AGENT_INBOX_SECRET_SERVICE", None)
+
+    def test_revoking_list_access_invalidates_old_poll_url(self):
+        st, rep = self.gate.submit_secret_list_access("127.0.0.1", "box", {"agent": "claude"})
+        self.assertEqual(st, 202)
+        self.decide(rep["id"], 0)
+        token = poll_token(rep)
+        self.assertEqual(self.gate.secret_status("box", rep["id"], token)[0], 200)
+        # Revoke allowlist entry directly.
+        allow_path = self.inbox / "secret-list-allow.json"
+        allow_path.write_text("{}\n")
+        self.assertEqual(self.gate.secret_status("box", rep["id"], token)[0], 403)
+
 
 class SecretsHttpAndCliTest(unittest.TestCase):
     def setUp(self):

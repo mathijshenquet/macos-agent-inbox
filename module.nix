@@ -31,6 +31,7 @@ let
     export AGENT_INBOX_SRC=${lib.escapeShellArg (toString src)}
     export AGENT_INBOX_INBOX=${lib.escapeShellArg cfg.inbox}
     export AGENT_INBOX_CACHE=${lib.escapeShellArg "${home}/.cache/agent-inbox"}
+    export AGENT_INBOX_PORT=${lib.escapeShellArg (toString cfg.port)}
     export AGENT_INBOX_SECRET_SERVICE=${lib.escapeShellArg cfg.secrets.service}
     export AGENT_INBOX_SIGN_IDENTIFIER=${lib.escapeShellArg cfg.secrets.signIdentifier}
     ${
@@ -112,6 +113,12 @@ in
         default = "nl.mthq.agent-inbox";
         description = "Bundle identifier embedded when signing the helper.";
       };
+      envFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/Users/me/.config/agent-inbox/1password.env";
+        description = "Optional KEY=VALUE file loaded ONLY into external secret backend subprocesses (never exposed to /requests sessions).";
+      };
     };
     path = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -176,6 +183,10 @@ in
           assertion = lib.length labels == lib.length (lib.unique labels);
           message = "services.agent-inbox: duplicate label across tunnels / local listener.";
         }
+        {
+          assertion = !(cfg.secrets.enable && cfg.secrets.backend == "keychain" && cfg.secrets.signIdentity == null);
+          message = "services.agent-inbox.secrets.backend = \"keychain\" requires secrets.signIdentity (an Apple Developer ID or local Code Signing cert in Keychain Access) so rebuilds do not strand existing Keychain ACLs.";
+        }
       ];
 
     home.packages = lib.optional cfg.secrets.enable secretCli;
@@ -222,6 +233,10 @@ in
             ++ lib.optionals (cfg.secrets.signIdentity != null) [
               "--sign-identity"
               cfg.secrets.signIdentity
+            ]
+            ++ lib.optionals (cfg.secrets.envFile != null) [
+              "--secret-env-file"
+              cfg.secrets.envFile
             ]
           )
           ++ lib.concatLists (

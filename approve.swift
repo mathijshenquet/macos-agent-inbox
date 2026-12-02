@@ -122,16 +122,11 @@ func keychainSet(service: String, name: String, value: Data) {
         stderr("SecAccessCreate failed: \(accessStatus)\n")
         exit(1)
     }
-    let deleteQuery: [String: Any] = [
+    let matchQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
         kSecAttrAccount as String: name,
     ]
-    let delStatus = SecItemDelete(deleteQuery as CFDictionary)
-    if delStatus != errSecSuccess && delStatus != errSecItemNotFound {
-        stderr("keychain delete before set failed: \(delStatus) \(SecCopyErrorMessageString(delStatus, nil) ?? "" as CFString)\n")
-        exit(1)
-    }
     let addQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
@@ -140,6 +135,18 @@ func keychainSet(service: String, name: String, value: Data) {
         kSecAttrAccess as String: itemAccess,
     ]
     let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecDuplicateItem {
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: value,
+            kSecAttrAccess as String: itemAccess,
+        ]
+        let updStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        guard updStatus == errSecSuccess else {
+            stderr("keychain update failed: \(updStatus) \(SecCopyErrorMessageString(updStatus, nil) ?? "" as CFString)\n")
+            exit(1)
+        }
+        return
+    }
     guard addStatus == errSecSuccess else {
         stderr("keychain add failed: \(addStatus) \(SecCopyErrorMessageString(addStatus, nil) ?? "" as CFString)\n")
         exit(1)

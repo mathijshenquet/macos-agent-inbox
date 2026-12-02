@@ -71,7 +71,19 @@ def resolve_base_url(explicit: str | None) -> str:
             if probe_url(candidate):
                 return candidate
         return candidates[0]
-    return "http://127.0.0.1:8740"
+    port = os.environ.get("AGENT_INBOX_PORT", "").strip() or "8740"
+    local_url = f"http://127.0.0.1:{port}"
+    if probe_url(local_url):
+        return local_url
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=2)
+        if out.returncode == 0 and out.stdout.strip():
+            tailnet_url = f"http://{out.stdout.split()[0]}:{port}"
+            if probe_url(tailnet_url):
+                return tailnet_url
+    except OSError:
+        pass
+    return local_url
 
 
 def http_json(
@@ -240,15 +252,42 @@ def _escape_req_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _resolve_cert_sha1(sign_identity: str) -> str | None:
+    try:
+        out = subprocess.run(["security", "find-identity", "-v", "-p", "codesigning"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        match = re.match(r'\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$', line)
+        if match and match.group(2) == sign_identity:
+            return match.group(1).lower()
+    return None
+
+
+def _codesign_requirement(identifier: str, sign_identity: str | None) -> str:
+    req = f'identifier "{_escape_req_string(identifier)}"'
+    if not sign_identity:
+        return req
+    if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
+        return f'{req} and certificate leaf = H"{sign_identity.lower()}"'
+    apple_match = re.fullmatch(r"(?:Developer ID Application|Apple Development): .+\(([A-Z0-9]{10})\)", sign_identity)
+    if apple_match:
+        team_id = apple_match.group(1)
+        return (
+            f'anchor apple generic and {req}'
+            f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+            f' and certificate leaf[subject.OU] = "{team_id}"'
+        )
+    sha1 = _resolve_cert_sha1(sign_identity)
+    if sha1:
+        return f'{req} and certificate leaf = H"{sha1}"'
+    return f'{req} and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+
+
 def _verify_helper(helper: Path, sign_identity: str | None, identifier: str) -> bool:
     if not helper.is_file():
         return False
-    req = f'identifier "{_escape_req_string(identifier)}"'
-    if sign_identity:
-        if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
-            req += f' and certificate leaf = H"{sign_identity.lower()}"'
-        else:
-            req += f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+    req = _codesign_requirement(identifier, sign_identity)
     verify = subprocess.run(
         ["codesign", "--verify", "--strict", f"-R={req}", str(helper)],
         capture_output=True,
@@ -277,8 +316,13 @@ def ensure_local_helper(args) -> Path:
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
 
-    if not _verify_helper(helper, sign_identity, identifier):
-        helper.parent.mkdir(parents=True, exist_ok=True)
+    # Without a pinned signing identity, never trust a pre-existing cached binary:
+    # rebuild freshly from the immutable source before passing plaintext stdin to set/rm.
+    if not sign_identity or not _verify_helper(helper, sign_identity, identifier):
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(cache, 0o700)
+        helper.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(helper.parent, 0o700)
         fd, tmp_name = tempfile.mkstemp(dir=str(helper.parent), prefix=".agent-inbox.")
         os.close(fd)
         tmp = Path(tmp_name)
@@ -298,6 +342,7 @@ def ensure_local_helper(args) -> Path:
                 ],
                 check=True,
             )
+            os.chmod(tmp, 0o500)
             os.replace(tmp, helper)
         except Exception:
             tmp.unlink(missing_ok=True)

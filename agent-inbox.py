@@ -94,6 +94,7 @@ class Gate:
         tailnet: bool,
         secret_backend: str | None = None,
         secret_service: str = "agent-inbox",
+        secret_env_file: Path | None = None,
         ensure_helper=None,
     ):
         self.inbox = inbox
@@ -104,6 +105,7 @@ class Gate:
         self.tailnet = tailnet
         self.secret_backend = secret_backend
         self.secret_service = secret_service
+        self.secret_env_file = secret_env_file
         self.secret_backend_cmd = secret_backend_command(secret_backend) if secret_backend and secret_backend != "keychain" else None
         self.lock = threading.Condition()
         self.git_lock = threading.Lock()
@@ -173,6 +175,12 @@ class Gate:
             git(self.inbox, "add", LIST_ALLOW_FILE)
             git(self.inbox, "commit", "-q", "-m", f"allow secret list: {host}")
 
+    def _backend_env(self) -> dict[str, str]:
+        env = {**os.environ, "AGENT_INBOX_SECRET_SERVICE": self.secret_service}
+        if self.secret_env_file:
+            env.update(load_env_file(self.secret_env_file))
+        return env
+
     def list_secrets(self) -> list[str]:
         if not self.secret_backend:
             raise RuntimeError("secrets are disabled")
@@ -186,9 +194,14 @@ class Gate:
             )
             names = json.loads(res.stdout or "[]")
             return sorted({n for n in names if valid_secret_name(n)})
-        env = {**os.environ, "AGENT_INBOX_SECRET_SERVICE": self.secret_service}
-        res = subprocess.run([*self.secret_backend_cmd, "list"], check=True, capture_output=True, text=True, timeout=30, env=env)
-        raw = res.stdout.strip()
+        res = subprocess.run(
+            [*self.secret_backend_cmd, "list"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+            env=self._backend_env(),
+        )
+        raw = res.stdout.decode("utf-8").strip()
         if not raw:
             return []
         try:
@@ -200,13 +213,14 @@ class Gate:
         return sorted({line.strip() for line in raw.splitlines() if valid_secret_name(line.strip())})
 
     def _fetch_external_secrets(self, names: list[str]) -> tuple[dict[str, str], list[str]]:
-        env = {**os.environ, "AGENT_INBOX_SECRET_SERVICE": self.secret_service}
+        env = self._backend_env()
         found: dict[str, str] = {}
         missing: list[str] = []
         for name in names:
-            res = subprocess.run([*self.secret_backend_cmd, "get", name], capture_output=True, text=True, timeout=30, env=env)
+            # Capture raw bytes to avoid universal-newline conversion corrupting CRLF/CR secrets.
+            res = subprocess.run([*self.secret_backend_cmd, "get", name], capture_output=True, timeout=30, env=env)
             if res.returncode == 0:
-                found[name] = res.stdout
+                found[name] = res.stdout.decode("utf-8")
             elif res.returncode == 44:
                 missing.append(name)
             else:
@@ -419,6 +433,7 @@ class Gate:
             if kind == "secret-list-access":
                 if state != "approved":
                     return 200, {"id": id, "state": state}
+                allow_key = item.get("allow_key")
             else:
                 if state == "missing":
                     return 200, {"id": id, "state": "missing", "missing": list(item["missing"])}
@@ -432,6 +447,8 @@ class Gate:
                     item["state"] = "claimed"
                     return 200, {"id": id, "state": "approved", "secrets": values}
                 return 200, {"id": id, "state": state}
+        if not allow_key or not self._is_list_allowed(allow_key):
+            return 403, {"error": "list access has been revoked"}
         try:
             return 200, {"id": id, "state": "approved", "names": self.list_secrets()}
         except Exception as error:
@@ -489,7 +506,7 @@ class Gate:
                 check=True,
                 capture_output=True,
                 timeout=120,
-                env={**os.environ, "AGENT_INBOX_EVENT": "message"},
+                env={**deliver_env(), "AGENT_INBOX_EVENT": "message"},
             )
         except Exception as error:
             log(f"could not deliver message {number} on {id}: {error!r}")
@@ -549,19 +566,23 @@ class Gate:
             return
 
         if kind == "secret-list-access":
-            item["state"] = state
-            item["decided_ts"] = time.time()
-            self.record(item, host, state=state)
             if state == "approved":
                 allow_key = item.get("allow_key")
                 if not allow_key:
                     ident = self.resolve_identity(item["ip"], item["label"])
                     if ident is None:
                         item["state"] = "failed"
+                        item["decided_ts"] = time.time()
+                        self.record(item, host, state="failed")
                         log(f"failed secret-list-access {item['id']}: unresolved identity")
                         return
                     allow_key, host = ident
+                    item["allow_key"] = allow_key
                 self._grant_list_access(allow_key, host, item["agent"])
+            self.record(item, host, state=state)
+            with self.lock:
+                item["state"] = state
+                item["decided_ts"] = time.time()
             log(f"{item['state']} secret-list-access {item['id']} from {host}")
             return
 
@@ -682,7 +703,13 @@ class Gate:
 
         def send():
             try:
-                subprocess.run(["hc", "send", item["reply_to"], message], check=True, capture_output=True, timeout=120)
+                subprocess.run(
+                    ["hc", "send", item["reply_to"], message],
+                    check=True,
+                    capture_output=True,
+                    timeout=120,
+                    env=deliver_env(),
+                )
             except Exception as error:
                 log(f"could not tell {item['reply_to']} about {item['id']}: {error!r}")
 
@@ -741,7 +768,36 @@ class Gate:
 
     def dispatch(self, folder: Path):
         message = self.copy["handoff"].format(folder=folder)
-        subprocess.run([*self.deliver, str(folder), message], check=True, capture_output=True, timeout=120)
+        subprocess.run([*self.deliver, str(folder), message], check=True, capture_output=True, timeout=120, env=deliver_env())
+
+
+SENSITIVE_BACKEND_ENV_PREFIXES = ("OP_SESSION_", "OP_CONNECT_", "AGENT_INBOX_SECRET_")
+SENSITIVE_BACKEND_ENV_NAMES = {"OP_SERVICE_ACCOUNT_TOKEN", "OP_BIOMETRIC_UNLOCK_ENABLED"}
+
+
+def deliver_env() -> dict[str, str]:
+    """Strip secret-backend credentials so ordinary /requests sessions never inherit them."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in SENSITIVE_BACKEND_ENV_NAMES and not k.startswith(SENSITIVE_BACKEND_ENV_PREFIXES)
+    }
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
 
 
 def atomic_write(path: Path, text: str):
@@ -805,19 +861,49 @@ def _escape_req_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _resolve_cert_sha1(sign_identity: str) -> str | None:
+    try:
+        out = subprocess.run(["security", "find-identity", "-v", "-p", "codesigning"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        match = re.match(r'\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$', line)
+        if match and match.group(2) == sign_identity:
+            return match.group(1).lower()
+    return None
+
+
 def _codesign_requirement(identifier: str, sign_identity: str | None) -> str:
     req = f'identifier "{_escape_req_string(identifier)}"'
-    if sign_identity:
-        if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
-            req += f' and certificate leaf = H"{sign_identity.lower()}"'
-        else:
-            req += f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
-    return req
+    if not sign_identity:
+        return req
+    if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
+        return f'{req} and certificate leaf = H"{sign_identity.lower()}"'
+    apple_match = re.fullmatch(r"(?:Developer ID Application|Apple Development): .+\(([A-Z0-9]{10})\)", sign_identity)
+    if apple_match:
+        team_id = apple_match.group(1)
+        return (
+            f'anchor apple generic and {req}'
+            f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+            f' and certificate leaf[subject.OU] = "{team_id}"'
+        )
+    sha1 = _resolve_cert_sha1(sign_identity)
+    if sha1:
+        return f'{req} and certificate leaf = H"{sha1}"'
+    return f'{req} and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
 
 
-def verify_helper(helper: Path, sign_identity: str | None = None, identifier: str = DEFAULT_IDENTIFIER) -> bool:
+def verify_helper(
+    helper: Path,
+    sign_identity: str | None = None,
+    identifier: str = DEFAULT_IDENTIFIER,
+    expected_sha256: str | None = None,
+) -> bool:
     if not helper.is_file():
         return False
+    if expected_sha256 is not None:
+        if hashlib.sha256(helper.read_bytes()).hexdigest() != expected_sha256:
+            return False
     req = _codesign_requirement(identifier, sign_identity)
     verify = subprocess.run(
         ["codesign", "--verify", "--strict", f"-R={req}", str(helper)],
@@ -838,6 +924,8 @@ def build_helper(
     cache: Path,
     sign_identity: str | None = None,
     identifier: str = DEFAULT_IDENTIFIER,
+    expected_sha256: str | None = None,
+    force_rebuild: bool = False,
 ) -> Path:
     # The Touch ID prompt names the program, so the binary is called agent-inbox.
     hasher = hashlib.sha256(source.read_bytes())
@@ -847,8 +935,11 @@ def build_helper(
     hasher.update(identifier.encode())
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
-    if not verify_helper(helper, sign_identity=sign_identity, identifier=identifier):
-        helper.parent.mkdir(parents=True, exist_ok=True)
+    if force_rebuild or not verify_helper(helper, sign_identity=sign_identity, identifier=identifier, expected_sha256=expected_sha256):
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(cache, 0o700)
+        helper.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(helper.parent, 0o700)
         fd, tmp_name = tempfile.mkstemp(dir=str(helper.parent), prefix=".agent-inbox.")
         os.close(fd)
         tmp = Path(tmp_name)
@@ -868,6 +959,7 @@ def build_helper(
                 ],
                 check=True,
             )
+            os.chmod(tmp, 0o500)
             os.replace(tmp, helper)
         except Exception:
             tmp.unlink(missing_ok=True)
@@ -1018,6 +1110,12 @@ def main():
         help="enable /secrets endpoints backed by macOS Keychain, 1password, or COMMAND",
     )
     parser.add_argument("--secret-service", default="agent-inbox", help="Keychain service name or 1Password vault name")
+    parser.add_argument(
+        "--secret-env-file",
+        type=Path,
+        default=None,
+        help="Optional KEY=VALUE env file loaded ONLY into external secret backend subprocesses",
+    )
     parser.add_argument("--sign-identity", default=None, help="macOS codesign identity for the Touch ID/Keychain helper")
     parser.add_argument("--sign-identifier", default=DEFAULT_IDENTIFIER, help="codesign bundle identifier for the helper")
     args = parser.parse_args()
@@ -1026,15 +1124,27 @@ def main():
 
     inbox = args.inbox.expanduser()
     cache = args.cache.expanduser()
+    secret_env_file = args.secret_env_file.expanduser() if args.secret_env_file else None
     if args.model:
         os.environ["AGENT_INBOX_MODEL"] = args.model
     copy = json.loads((HERE / "copy.json").read_text())[args.language]
     prepare_inbox(inbox, args.icon)
 
-    def ensure_helper() -> Path:
-        return build_helper(HERE / "approve.swift", cache, sign_identity=args.sign_identity, identifier=args.sign_identifier)
+    pinned_sha: list[str | None] = [None]
 
-    helper = ensure_helper()
+    def ensure_helper(initial: bool = False) -> Path:
+        h = build_helper(
+            HERE / "approve.swift",
+            cache,
+            sign_identity=args.sign_identity,
+            identifier=args.sign_identifier,
+            expected_sha256=pinned_sha[0],
+            force_rebuild=initial and not args.sign_identity,
+        )
+        pinned_sha[0] = hashlib.sha256(h.read_bytes()).hexdigest()
+        return h
+
+    helper = ensure_helper(initial=True)
     gate = Gate(
         inbox,
         helper,
@@ -1043,6 +1153,7 @@ def main():
         tailnet=not args.no_tailnet,
         secret_backend=args.secret_backend,
         secret_service=args.secret_service,
+        secret_env_file=secret_env_file,
         ensure_helper=ensure_helper,
     )
     threading.Thread(target=gate.run, daemon=True).start()
