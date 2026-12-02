@@ -103,6 +103,10 @@ func keychainRead(service: String, names: [String]) -> ([String: String], [Strin
 }
 
 func keychainSet(service: String, name: String, value: Data) {
+    guard String(data: value, encoding: .utf8) != nil else {
+        stderr("secret value must be valid UTF-8\n")
+        exit(64)
+    }
     guard requireTouchIDSync(reason: "save secret '\(name)' in \(service)") else {
         exit(1)
     }
@@ -162,8 +166,17 @@ func keychainDelete(service: String, name: String) {
     }
 }
 
+func isUnsafeScalar(_ s: UnicodeScalar) -> Bool {
+    let v = s.value
+    return v < 0x20 || v == 0x7f || (v >= 0x80 && v <= 0x9f)
+        || v == 0x200e || v == 0x200f
+        || (v >= 0x202a && v <= 0x202e)
+        || (v >= 0x2066 && v <= 0x2069)
+        || v == 0x2028 || v == 0x2029
+}
+
 func validKeychainToken(_ value: String) -> Bool {
-    !value.isEmpty && value.count <= 128 && !value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
+    !value.isEmpty && value.count <= 128 && !value.unicodeScalars.contains(where: isUnsafeScalar)
 }
 
 if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "keychain" {
@@ -288,9 +301,26 @@ func boxed(_ inner: NSView, fill: NSColor = .quaternaryLabelColor.withAlphaCompo
 }
 
 // The request in a quiet box: the one piece of text the agent wrote.
+// Bounded in height via a scroll view so a tall multiline payload can never push
+// the Touch ID sensor or Deny button off-screen.
 let request = label(prompt.request, size: 13)
 request.preferredMaxLayoutWidth = width - 24
-let requestBox = boxed(request)
+let requestInner: NSView
+let requestHeight = request.fittingSize.height
+if requestHeight > 220 {
+    let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.drawsBackground = false
+    scroll.borderType = .noBorder
+    request.frame = NSRect(x: 0, y: 0, width: width - 24, height: requestHeight)
+    scroll.documentView = request
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    scroll.heightAnchor.constraint(equalToConstant: 220).isActive = true
+    requestInner = scroll
+} else {
+    requestInner = request
+}
+let requestBox = boxed(requestInner)
 
 let deny = Deny()
 let denyButton = NSButton(title: prompt.deny, target: deny, action: #selector(Deny.deny(_:)))
@@ -318,7 +348,8 @@ stack.addArrangedSubview(label(prompt.title, size: 15, weight: .semibold))
 // Whenever secrets are requested, render their exact names directly from requestedSecrets
 // so no caller can hide which Keychain items will be read on approval.
 if !requestedSecrets.isEmpty {
-    let header = prompt.secrets_label ?? "Secrets"
+    let baseHeader = prompt.secrets_label ?? "Secrets"
+    let header = prompt.keychain_service.map { "\(baseHeader) (\($0))" } ?? baseHeader
     let secretStack = NSStackView()
     secretStack.orientation = .vertical
     secretStack.alignment = .leading

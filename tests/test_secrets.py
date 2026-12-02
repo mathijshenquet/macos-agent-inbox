@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -31,6 +32,11 @@ def make_inbox(work: Path) -> Path:
     subprocess.run(["git", "-C", str(inbox), "config", "user.email", "test@example.com"], check=True)
     subprocess.run(["git", "-C", str(inbox), "config", "user.name", "test"], check=True)
     return inbox
+
+
+def poll_token(reply: dict) -> str:
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(reply["poll"]).query)
+    return query["token"][0]
 
 
 def make_keychain_stub(work: Path, store_path: Path, prompt_log: Path) -> Path:
@@ -112,7 +118,7 @@ class SecretsGateTest(unittest.TestCase):
         self.assertEqual(gate.submit_secret("127.0.0.1", "box", {"name": "a", "reason": "r"})[0], 404)
         self.assertEqual(gate.submit_secret_list_access("127.0.0.1", "box", {})[0], 404)
 
-    def test_one_shot_claim_and_no_disk_leak(self):
+    def test_one_shot_claim_token_and_no_disk_leak(self):
         status, reply = self.gate.submit_secret(
             "127.0.0.1",
             "box",
@@ -120,7 +126,9 @@ class SecretsGateTest(unittest.TestCase):
         )
         self.assertEqual(status, 202)
         id = reply["id"]
-        self.assertEqual(reply["poll"], f"/secrets/{id}")
+        token = poll_token(reply)
+        self.assertEqual(len(token), 32)
+        self.assertEqual(reply["poll"], f"/secrets/{id}?token={token}")
 
         self.decide(id, 0)
 
@@ -132,11 +140,15 @@ class SecretsGateTest(unittest.TestCase):
         # Namespace isolation: /requests/<id> cannot see secret requests.
         self.assertEqual(self.gate.status("box", id)[0], 404)
 
-        # Another sender cannot claim or wipe the secret.
-        self.assertEqual(self.gate.secret_status("other", id)[0], 404)
+        # Missing or wrong claim token (even from same sender!) is rejected and does NOT wipe.
+        self.assertEqual(self.gate.secret_status("box", id, None)[0], 404)
+        self.assertEqual(self.gate.secret_status("box", id, "0" * 32)[0], 404)
 
-        # First poll returns the secrets and immediately wipes them.
-        st1, body1 = self.gate.secret_status("box", id)
+        # Another sender with even the right token cannot claim or wipe the secret.
+        self.assertEqual(self.gate.secret_status("other", id, token)[0], 404)
+
+        # First valid poll returns the secrets and immediately wipes them.
+        st1, body1 = self.gate.secret_status("box", id, token)
         self.assertEqual(st1, 200)
         self.assertEqual(body1["state"], "approved")
         self.assertEqual(
@@ -145,42 +157,53 @@ class SecretsGateTest(unittest.TestCase):
         )
 
         # Second poll returns claimed with no secrets.
-        st2, body2 = self.gate.secret_status("box", id)
+        st2, body2 = self.gate.secret_status("box", id, token)
         self.assertEqual((st2, body2), (200, {"id": id, "state": "claimed"}))
 
-        # Audit record exists in ~/inbox, but NEVER contains any secret value!
+        # Audit record exists in ~/inbox with state "approved", NEVER secrets or claim_token!
         approval = (self.inbox / id / "approval.json").read_text()
+        self.assertIn('"state": "approved"', approval)
         self.assertIn("wandb-api-key", approval)
         self.assertNotIn("wandb-super-secret", approval)
         self.assertNotIn("near-super-secret", approval)
+        self.assertNotIn(token, approval)
         git_log = subprocess.run(["git", "-C", str(self.inbox), "log", "-p"], capture_output=True, text=True, check=True).stdout
         self.assertNotIn("wandb-super-secret", git_log)
         self.assertNotIn("near-super-secret", git_log)
+        self.assertNotIn(token, git_log)
 
     def test_unclaimed_secret_expires(self):
         _, reply = self.gate.submit_secret("127.0.0.1", "box", {"name": "wandb-api-key", "reason": "test"})
-        id = reply["id"]
+        id, token = reply["id"], poll_token(reply)
         self.decide(id, 0)
         self.gate.requests[id]["secret_expires_at"] = time.time() - 1
-        st, body = self.gate.secret_status("box", id)
+        st, body = self.gate.secret_status("box", id, token)
         self.assertEqual((st, body), (200, {"id": id, "state": "expired_unclaimed"}))
         self.assertIsNone(self.gate.requests[id]["secret_values"])
 
+    def test_helper_exit_3_is_failed_not_denied(self):
+        _, reply = self.gate.submit_secret("127.0.0.1", "box", {"name": "wandb-api-key", "reason": "test"})
+        id, token = reply["id"], poll_token(reply)
+        self.decide(id, 3)
+        self.assertEqual(self.gate.secret_status("box", id, token)[1], {"id": id, "state": "failed"})
+        # Keychain error must NOT increment denial cooldown counter.
+        self.assertEqual(self.gate.denials.get("box", 0), 0)
+
     def test_missing_secret_only_revealed_after_approval(self):
         _, reply = self.gate.submit_secret("127.0.0.1", "box", {"name": "does-not-exist", "reason": "test"})
-        id = reply["id"]
+        id, token = reply["id"], poll_token(reply)
         self.decide(id, 1)
-        self.assertEqual(self.gate.secret_status("box", id)[1], {"id": id, "state": "denied"})
+        self.assertEqual(self.gate.secret_status("box", id, token)[1], {"id": id, "state": "denied"})
 
         _, reply2 = self.gate.submit_secret("127.0.0.1", "box", {"name": "does-not-exist", "reason": "test"})
-        id2 = reply2["id"]
+        id2, token2 = reply2["id"], poll_token(reply2)
         self.decide(id2, 0)
         self.assertEqual(
-            self.gate.secret_status("box", id2)[1],
+            self.gate.secret_status("box", id2, token2)[1],
             {"id": id2, "state": "missing", "missing": ["does-not-exist"]},
         )
 
-    def test_validation_rejects_bad_names(self):
+    def test_validation_rejects_bad_names_and_bidi_and_overflow(self):
         for bad in [
             {"reason": "x"},
             {"name": "a", "names": ["a"], "reason": "x"},
@@ -189,6 +212,9 @@ class SecretsGateTest(unittest.TestCase):
             {"name": "has space", "reason": "x"},
             {"name": "a\nb", "reason": "x"},
             {"name": "wandb-api-key", "reason": ""},
+            {"name": "wandb-api-key", "reason": "ok\u202espoof"},
+            {"name": "wandb-api-key", "reason": "a\n" * 20},
+            {"name": "wandb-api-key", "reason": "ok", "agent": "bot\u202e"},
             {"names": [f"s{i}" for i in range(11)], "reason": "x"},
         ]:
             self.assertEqual(self.gate.submit_secret("127.0.0.1", "box", bad)[0], 400, bad)
@@ -201,16 +227,20 @@ class SecretsGateTest(unittest.TestCase):
         st, rep = self.gate.submit_secret_list_access("127.0.0.1", "box", {"agent": "claude"})
         self.assertEqual(st, 202)
         self.decide(rep["id"], 1)
-        self.assertEqual(self.gate.secret_status("box", rep["id"])[1], {"id": rep["id"], "state": "denied"})
+        self.assertEqual(self.gate.secret_status("box", rep["id"], poll_token(rep))[1], {"id": rep["id"], "state": "denied"})
         self.assertEqual(self.gate.get_secret_list("127.0.0.1", "box")[0], 403)
 
-        # Approved request remembers the host in secret-list-allow.json.
+        # Approved request remembers the host under namespaced key in secret-list-allow.json.
         st, rep = self.gate.submit_secret_list_access("127.0.0.1", "box", {"agent": "claude", "reason": "discover keys"})
         self.assertEqual(st, 202)
         self.decide(rep["id"], 0)
-        st_poll, body_poll = self.gate.secret_status("box", rep["id"])
+        st_poll, body_poll = self.gate.secret_status("box", rep["id"], poll_token(rep))
         self.assertEqual(st_poll, 200)
         self.assertEqual(body_poll["names"], ["near-ai-api-key", "wandb-api-key"])
+
+        allow_data = json.loads((self.inbox / "secret-list-allow.json").read_text())
+        self.assertIn("tunnel:box", allow_data)
+        self.assertEqual(allow_data["tunnel:box"]["host"], "box")
 
         # Subsequent GET /secrets AND POST /secrets/list-access succeed without prompting.
         before = len(self.prompts())
@@ -223,6 +253,23 @@ class SecretsGateTest(unittest.TestCase):
 
         # Another host is still unauthorized.
         self.assertEqual(self.gate.get_secret_list("127.0.0.1", "other-box")[0], 403)
+
+    def test_tailnet_whois_failure_fails_closed(self):
+        gate = agent_inbox.Gate(
+            self.inbox,
+            self.helper,
+            [str(self.deliver)],
+            self.copy,
+            tailnet=True,
+            secret_backend="keychain",
+        )
+        orig = agent_inbox.whois_identity
+        agent_inbox.whois_identity = lambda ip: None
+        try:
+            self.assertEqual(gate.get_secret_list("100.64.0.99", None)[0], 503)
+            self.assertEqual(gate.submit_secret_list_access("100.64.0.99", None, {})[0], 503)
+        finally:
+            agent_inbox.whois_identity = orig
 
     def test_external_pluggable_backend(self):
         backend = self.work / "ext-backend.py"
@@ -254,11 +301,16 @@ class SecretsGateTest(unittest.TestCase):
         os.environ["APPROVE_CODE"] = "0"
         gate.handle(item)
 
-        # Prompt showed secrets list, but did NOT pass keychain_service.
         prompt = self.prompts()[-1]
         self.assertEqual(prompt["secrets"], ["alpha"])
         self.assertNotIn("keychain_service", prompt)
-        self.assertEqual(gate.secret_status("box", rep["id"])[1]["secrets"], {"alpha": "val-alpha"})
+        self.assertEqual(gate.secret_status("box", rep["id"], poll_token(rep))[1]["secrets"], {"alpha": "val-alpha"})
+
+    def test_verify_helper_rejects_tampered_script(self):
+        fake = self.work / "fake-helper"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        self.assertFalse(agent_inbox.verify_helper(fake, sign_identity=None, identifier="nl.mthq.agent-inbox"))
 
 
 class SecretsHttpAndCliTest(unittest.TestCase):
@@ -288,7 +340,6 @@ class SecretsHttpAndCliTest(unittest.TestCase):
         os.environ["APPROVE_CODE"] = "0"
         threading.Thread(target=self.gate.run, daemon=True).start()
 
-        # Pick an ephemeral free port.
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         self.port = sock.getsockname()[1]
@@ -306,17 +357,28 @@ class SecretsHttpAndCliTest(unittest.TestCase):
         agent_inbox.SECRET_DIALOG_GAP = self._orig_secret_gap
         os.environ.pop("APPROVE_CODE", None)
 
-    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+    def run_cli(self, *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [sys.executable, str(ROOT / "agent-inbox-secret.py"), *args],
             capture_output=True,
             text=True,
             timeout=15,
+            env=env,
         )
 
-    def test_cli_run_get_list_and_revoke(self):
-        # 1. list auto-requests one-time approval and returns names.
-        res = self.run_cli("list", "--url", self.url, "--agent", "cli-test")
+    def test_cli_run_get_list_proxy_bypass_and_revoke(self):
+        # 1. list auto-requests one-time approval and ignores HTTP_PROXY!
+        res = self.run_cli(
+            "list",
+            "--url",
+            self.url,
+            "--agent",
+            "cli-test",
+            env_extra={"HTTP_PROXY": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"},
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.splitlines(), ["other-key", "wandb-api-key"])
 
@@ -349,7 +411,7 @@ class SecretsHttpAndCliTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "tok-123:tok-456")
 
-        # 5. revoke-list revokes host access cleanly.
+        # 5. revoke-list matches display host name and revokes access cleanly.
         res = self.run_cli("revoke-list", "test-host", "--inbox", str(self.inbox))
         self.assertEqual(res.returncode, 0, res.stderr)
         with self.assertRaises(urllib.error.HTTPError) as ctx:

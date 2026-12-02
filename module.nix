@@ -22,16 +22,27 @@ let
     ];
   };
   localLabel = if cfg.language == "nl" then "deze Mac" else "this Mac";
+  defaultUrl =
+    if cfg.local then
+      "http://127.0.0.1:${toString cfg.port}"
+    else
+      (config.programs.agent-inbox-secret.url or null);
   secretCli = pkgs.writeShellScriptBin "agent-inbox-secret" ''
     export AGENT_INBOX_SRC=${lib.escapeShellArg (toString src)}
     export AGENT_INBOX_INBOX=${lib.escapeShellArg cfg.inbox}
+    export AGENT_INBOX_CACHE=${lib.escapeShellArg "${home}/.cache/agent-inbox"}
     export AGENT_INBOX_SECRET_SERVICE=${lib.escapeShellArg cfg.secrets.service}
     export AGENT_INBOX_SIGN_IDENTIFIER=${lib.escapeShellArg cfg.secrets.signIdentifier}
-    ${lib.optionalString (cfg.secrets.signIdentity != null) ''
-      export AGENT_INBOX_SIGN_IDENTITY=${lib.escapeShellArg cfg.secrets.signIdentity}
-    ''}
-    ${lib.optionalString cfg.local ''
-      export AGENT_INBOX_URL="''${AGENT_INBOX_URL:-http://127.0.0.1:${toString cfg.port}}"
+    ${
+      if cfg.secrets.signIdentity != null then
+        "export AGENT_INBOX_SIGN_IDENTITY=${lib.escapeShellArg cfg.secrets.signIdentity}"
+      else
+        "unset AGENT_INBOX_SIGN_IDENTITY"
+    }
+    ${lib.optionalString (defaultUrl != null) ''
+      if [ -z "''${AGENT_INBOX_URL:-}" ]; then
+        export AGENT_INBOX_URL=${lib.escapeShellArg defaultUrl}
+      fi
     ''}
     exec ${pkgs.python3}/bin/python3 -I ${src}/agent-inbox-secret.py "$@"
   '';
@@ -146,18 +157,26 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = pkgs.stdenv.hostPlatform.isDarwin;
-        message = "agent-inbox needs macOS (Touch ID).";
-      }
-      {
-        assertion =
-          !cfg.local
-          || !(lib.any (tunnel: tunnel.localPort == cfg.port) (lib.attrValues cfg.tunnels));
-        message = "services.agent-inbox.local uses 127.0.0.1:<port>, which collides with a tunnel's localPort.";
-      }
-    ];
+    assertions =
+      let
+        tunnelList = lib.attrValues cfg.tunnels;
+        localPorts = map (t: t.localPort) tunnelList ++ lib.optional cfg.local cfg.port;
+        labels = map (t: t.label) tunnelList ++ lib.optional cfg.local localLabel;
+      in
+      [
+        {
+          assertion = pkgs.stdenv.hostPlatform.isDarwin;
+          message = "agent-inbox needs macOS (Touch ID).";
+        }
+        {
+          assertion = lib.length localPorts == lib.length (lib.unique localPorts);
+          message = "services.agent-inbox: duplicate localPort across tunnels / local listener.";
+        }
+        {
+          assertion = lib.length labels == lib.length (lib.unique labels);
+          message = "services.agent-inbox: duplicate label across tunnels / local listener.";
+        }
+      ];
 
     home.packages = lib.optional cfg.secrets.enable secretCli;
 

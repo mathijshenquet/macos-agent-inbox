@@ -12,9 +12,10 @@ When secrets are enabled (--secret-backend):
 GET  /secrets  -> 200 {"names": [...]} if this host has list access, else 403
 POST /secrets/list-access  {"agent": "<optional>", "reason": "<optional>"}  -> 200 {"state": "approved", "names": [...]} or 202 {"id", "poll"}
 POST /secrets  {"names": ["..."] (or "name": "..."), "reason": "<= 400 chars>", "agent": "<optional>",
-                "reply_to": "<optional>"}  -> 202 {"id", "poll"}
-GET  /secrets/<id>  -> {"id", "state", ...}; on the first poll after approval returns {"id", "state": "approved", "secrets": {...}}
-                       and wipes values from memory immediately (one-shot claim; auto-wiped after 60 s)
+                "reply_to": "<optional>"}  -> 202 {"id", "poll": "/secrets/<id>?token=<claim_token>"}
+GET  /secrets/<id>?token=<claim_token>  -> {"id", "state", ...}; on the first poll after approval returns
+                {"id", "state": "approved", "secrets": {...}} and wipes values from memory immediately
+                (one-shot claim; auto-wiped after 60 s; claim_token is never logged or written to disk)
 
 It listens on this Mac's tailnet address, where the sender is the tailnet node, and on any
 --listen ADDRESS:PORT=LABEL, where every request comes from LABEL: an ssh tunnel from a machine
@@ -27,6 +28,8 @@ which hands an agent session on this Mac a fixed message that names only the req
 """
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import http.server
 import json
@@ -38,9 +41,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 REQUEST_MAX = 400
+REQUEST_MAX_NEWLINES = 12
 DETAILS_MAX = 16 * 1024
 BODY_MAX = 32 * 1024
 DIALOG_GAP = 120
@@ -49,7 +54,9 @@ DENIALS_MAX = 3
 COOLDOWN = 600
 QUEUE_MAX = 5
 DIALOG_TIMEOUT = 120
-CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+# Reject ASCII controls (except \n), C1 controls, Unicode bidi overrides, and line/para separators.
+CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+SINGLE_LINE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 MESSAGE_MAX = 2000
 MESSAGES_MAX = 20
 MESSAGE_GAP = 5
@@ -58,8 +65,11 @@ SECRET_NAMES_MAX = 10
 SECRET_CLAIM_TTL = 60
 SECRET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 WHOIS_CACHE_TTL = 60
+WHOIS_CACHE_MAX = 256
+REQUEST_RETENTION = 7200
 LIST_ALLOW_FILE = "secret-list-allow.json"
 DEFAULT_IDENTIFIER = "nl.mthq.agent-inbox"
+HTTP_SOCKET_TIMEOUT = 15
 
 AGENT_MAX = 60
 # An hc terminal on another machine, never one on this Mac: "machine/t7" or "machine/name".
@@ -67,7 +77,7 @@ REPLY_TO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}/[a-z0-9_-]{1,32}")
 HERE = Path(__file__).resolve().parent
 
 _whois_lock = threading.Lock()
-_whois_cache: dict[str, tuple[str, float]] = {}
+_whois_cache: dict[str, tuple[str, str, float]] = {}
 
 
 def valid_secret_name(name: object) -> bool:
@@ -84,9 +94,11 @@ class Gate:
         tailnet: bool,
         secret_backend: str | None = None,
         secret_service: str = "agent-inbox",
+        ensure_helper=None,
     ):
         self.inbox = inbox
         self.helper = helper
+        self.ensure_helper = ensure_helper
         self.deliver = deliver
         self.copy = copy
         self.tailnet = tailnet
@@ -94,20 +106,47 @@ class Gate:
         self.secret_service = secret_service
         self.secret_backend_cmd = secret_backend_command(secret_backend) if secret_backend and secret_backend != "keychain" else None
         self.lock = threading.Condition()
+        self.git_lock = threading.Lock()
         self.requests: dict[str, dict] = {}
         self.queue: list[str] = []
         self.denials: dict[str, int] = {}
         self.cooldown_until: dict[str, float] = {}
         self.last_dialog = 0.0
         self.last_dialog_state = ""
+        self.last_dialog_sender = ""
+
+    @contextmanager
+    def _inbox_lock(self):
+        with self.git_lock:
+            lock_dir = self.inbox / ".git" if (self.inbox / ".git").is_dir() else self.inbox
+            lock_path = lock_dir / "agent-inbox.lock"
+            with open(lock_path, "a+") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _helper_path(self) -> Path:
+        if self.ensure_helper:
+            self.helper = self.ensure_helper()
+        return self.helper
+
+    def resolve_identity(self, ip: str, label: str | None) -> tuple[str, str] | None:
+        if label:
+            return f"tunnel:{label}", label
+        if self.tailnet:
+            return whois_identity(ip)
+        return f"ip:{ip}", ip
 
     def resolve_host(self, ip: str, label: str | None) -> str:
-        return label or (whois(ip) if self.tailnet else ip)
+        ident = self.resolve_identity(ip, label)
+        return ident[1] if ident else ip
 
     def _allowlist_path(self) -> Path:
         return self.inbox / LIST_ALLOW_FILE
 
-    def _read_list_allow(self) -> dict[str, dict]:
+    def _read_list_allow_unlocked(self) -> dict[str, dict]:
         path = self._allowlist_path()
         if not path.exists():
             return {}
@@ -117,18 +156,20 @@ class Gate:
         except ValueError:
             return {}
 
-    def _is_list_allowed(self, host: str) -> bool:
-        return host in self._read_list_allow()
+    def _is_list_allowed(self, allow_key: str) -> bool:
+        with self._inbox_lock():
+            return allow_key in self._read_list_allow_unlocked()
 
-    def _grant_list_access(self, host: str, agent: str):
-        with self.lock:
-            allow = self._read_list_allow()
-            allow[host] = {
+    def _grant_list_access(self, allow_key: str, host: str, agent: str):
+        with self._inbox_lock():
+            allow = self._read_list_allow_unlocked()
+            allow[allow_key] = {
+                "host": host,
                 "approved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "agent": agent or None,
             }
             path = self._allowlist_path()
-            path.write_text(json.dumps(allow, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+            atomic_write(path, json.dumps(allow, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
             git(self.inbox, "add", LIST_ALLOW_FILE)
             git(self.inbox, "commit", "-q", "-m", f"allow secret list: {host}")
 
@@ -137,7 +178,7 @@ class Gate:
             raise RuntimeError("secrets are disabled")
         if self.secret_backend == "keychain":
             res = subprocess.run(
-                [str(self.helper), "keychain", "list", self.secret_service],
+                [str(self._helper_path()), "keychain", "list", self.secret_service],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -172,13 +213,27 @@ class Gate:
                 raise RuntimeError(f"secret backend failed for {name} (exit {res.returncode})")
         return found, missing
 
+    def _prune_old_requests_locked(self):
+        cutoff = time.time() - REQUEST_RETENTION
+        stale = [
+            rid
+            for rid, existing in self.requests.items()
+            if existing["state"] not in ("queued", "asking")
+            and existing.get("decided_ts", 0.0)
+            and existing["decided_ts"] < cutoff
+            and not self.is_open(existing)
+        ]
+        for rid in stale:
+            self.requests.pop(rid, None)
+
     def _enqueue(self, sender: str, item: dict) -> tuple[int, dict]:
         with self.lock:
+            self._prune_old_requests_locked()
             wait = self.cooldown_until.get(sender, 0) - time.time()
             if wait > 0:
                 return 429, {"error": f"{DENIALS_MAX} denials in a row: cooling down", "retry_after": int(wait) + 1}
             if any(existing["sender"] == sender and existing["state"] in ("queued", "asking") for existing in self.requests.values()):
-                return 429, {"error": "this sender already has a request waiting", "retry_after": DIALOG_GAP}
+                return 429, {"error": "this sender already has a request waiting", "retry_after": SECRET_DIALOG_GAP if item["kind"] != "request" else DIALOG_GAP}
             if len(self.queue) >= QUEUE_MAX:
                 return 429, {"error": "queue full", "retry_after": DIALOG_GAP}
             id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
@@ -187,10 +242,17 @@ class Gate:
             item["state"] = "queued"
             item["host"] = None
             item["received_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            item["decided_ts"] = 0.0
+            claim_token = secrets.token_hex(16) if item["kind"] != "request" else None
+            if claim_token:
+                item["claim_token"] = claim_token
             self.requests[id] = item
             self.queue.append(id)
             self.lock.notify()
-        poll = f"/requests/{id}" if item["kind"] == "request" else f"/secrets/{id}"
+        if item["kind"] == "request":
+            poll = f"/requests/{id}"
+        else:
+            poll = f"/secrets/{id}?token={claim_token}"
         log(f"queued {item['kind']} {id} from {sender}")
         return 202, {"id": id, "poll": poll}
 
@@ -205,9 +267,9 @@ class Gate:
             return 400, {"error": "request must be a string; agent and details optional strings"}
         request = request.strip()
         agent = agent.strip()
-        if not 0 < len(request) <= REQUEST_MAX or CONTROL.search(request):
-            return 400, {"error": f"request: 1..{REQUEST_MAX} characters, no control characters"}
-        if len(agent) > AGENT_MAX or re.search(r"[\x00-\x1f\x7f]", agent):
+        if not 0 < len(request) <= REQUEST_MAX or CONTROL.search(request) or request.count("\n") > REQUEST_MAX_NEWLINES:
+            return 400, {"error": f"request: 1..{REQUEST_MAX} characters, <= {REQUEST_MAX_NEWLINES} newlines, no control characters"}
+        if len(agent) > AGENT_MAX or SINGLE_LINE_CONTROL.search(agent):
             return 400, {"error": f"agent: at most {AGENT_MAX} characters on one line"}
         if len(details.encode()) > DETAILS_MAX:
             return 400, {"error": f"details: at most {DETAILS_MAX} bytes"}
@@ -253,9 +315,9 @@ class Gate:
             return 400, {"error": "reason must be a string; agent optional string"}
         reason = reason.strip()
         agent = agent.strip()
-        if not 0 < len(reason) <= REQUEST_MAX or CONTROL.search(reason):
-            return 400, {"error": f"reason: 1..{REQUEST_MAX} characters, no control characters"}
-        if len(agent) > AGENT_MAX or re.search(r"[\x00-\x1f\x7f]", agent):
+        if not 0 < len(reason) <= REQUEST_MAX or CONTROL.search(reason) or reason.count("\n") > REQUEST_MAX_NEWLINES:
+            return 400, {"error": f"reason: 1..{REQUEST_MAX} characters, <= {REQUEST_MAX_NEWLINES} newlines, no control characters"}
+        if len(agent) > AGENT_MAX or SINGLE_LINE_CONTROL.search(agent):
             return 400, {"error": f"agent: at most {AGENT_MAX} characters on one line"}
         return self._enqueue(
             label or ip,
@@ -277,10 +339,11 @@ class Gate:
     def get_secret_list(self, ip: str, label: str | None) -> tuple[int, dict]:
         if not self.secret_backend:
             return 404, {"error": "secrets are not enabled on this inbox"}
-        host = self.resolve_host(ip, label)
-        with self.lock:
-            allowed = self._is_list_allowed(host)
-        if not allowed:
+        ident = self.resolve_identity(ip, label)
+        if ident is None:
+            return 503, {"error": "could not verify tailnet sender identity; try again"}
+        allow_key, host = ident
+        if not self._is_list_allowed(allow_key):
             return 403, {
                 "error": "this host is not yet authorized to list secret names",
                 "request_access": "/secrets/list-access",
@@ -300,14 +363,15 @@ class Gate:
             return 400, {"error": "agent and reason must be optional strings"}
         agent = agent.strip()
         reason = reason.strip()
-        if len(agent) > AGENT_MAX or re.search(r"[\x00-\x1f\x7f]", agent):
+        if len(agent) > AGENT_MAX or SINGLE_LINE_CONTROL.search(agent):
             return 400, {"error": f"agent: at most {AGENT_MAX} characters on one line"}
-        if len(reason) > REQUEST_MAX or CONTROL.search(reason):
-            return 400, {"error": f"reason: at most {REQUEST_MAX} characters, no control characters"}
-        host = self.resolve_host(ip, label)
-        with self.lock:
-            allowed = self._is_list_allowed(host)
-        if allowed:
+        if len(reason) > REQUEST_MAX or CONTROL.search(reason) or reason.count("\n") > REQUEST_MAX_NEWLINES:
+            return 400, {"error": f"reason: at most {REQUEST_MAX} characters, <= {REQUEST_MAX_NEWLINES} newlines, no control characters"}
+        ident = self.resolve_identity(ip, label)
+        if ident is None:
+            return 503, {"error": "could not verify tailnet sender identity; try again"}
+        allow_key, host = ident
+        if self._is_list_allowed(allow_key):
             try:
                 return 200, {"state": "approved", "names": self.list_secrets()}
             except Exception as error:
@@ -319,6 +383,8 @@ class Gate:
                 "kind": "secret-list-access",
                 "ip": ip,
                 "label": label,
+                "allow_key": allow_key,
+                "resolved_host": host,
                 "agent": agent,
                 "request": reason,
                 "details": "",
@@ -333,12 +399,20 @@ class Gate:
                 return 404, {"error": "no such request from this sender"}
             return 200, {"id": id, "state": item["state"], "open": self.is_open(item)}
 
-    def secret_status(self, sender: str, id: str) -> tuple[int, dict]:
+    def secret_status(self, sender: str, id: str, token: str | None) -> tuple[int, dict]:
         if not self.secret_backend:
             return 404, {"error": "secrets are not enabled on this inbox"}
         with self.lock:
             item = self.requests.get(id)
-            if not item or item["sender"] != sender or item.get("kind") not in ("secret", "secret-list-access"):
+            expected = item.get("claim_token") if item else None
+            if (
+                not item
+                or item["sender"] != sender
+                or item.get("kind") not in ("secret", "secret-list-access")
+                or not isinstance(token, str)
+                or not expected
+                or not secrets.compare_digest(token, expected)
+            ):
                 return 404, {"error": "no such secret request from this sender"}
             kind = item["kind"]
             state = item["state"]
@@ -367,8 +441,11 @@ class Gate:
     def _wipe_secret(self, id: str):
         with self.lock:
             item = self.requests.get(id)
-            if item and item.get("state") == "approved" and item.get("secret_values") is not None:
-                item["secret_values"] = None
+            if not item:
+                return
+            had_values = item.get("secret_values") is not None
+            item["secret_values"] = None
+            if had_values and item.get("state") == "approved":
                 item["state"] = "expired_unclaimed"
                 log(f"wiped unclaimed secret {id}")
 
@@ -400,10 +477,11 @@ class Gate:
             item["last_activity"] = time.time()
             number = item["messages"]
         folder = self.inbox / id
-        (folder / "messages").mkdir(exist_ok=True)
-        (folder / "messages" / f"{number:03d}-agent.txt").write_text(text + "\n")
-        git(self.inbox, "add", id)
-        git(self.inbox, "commit", "-q", "-m", f"message {number}: {id} from {item['host']}")
+        with self._inbox_lock():
+            (folder / "messages").mkdir(exist_ok=True)
+            (folder / "messages" / f"{number:03d}-agent.txt").write_text(text + "\n")
+            git(self.inbox, "add", id)
+            git(self.inbox, "commit", "-q", "-m", f"message {number}: {id} from {item['host']}")
         turn = self.copy["message"].format(host=item["host"], id=id, message=text)
         try:
             subprocess.run(
@@ -425,11 +503,12 @@ class Gate:
                 while not self.queue:
                     self.lock.wait()
                 next_item = self.requests[self.queue[0]]
-                gap = (
-                    SECRET_DIALOG_GAP
-                    if next_item["kind"] != "request" and self.last_dialog_state == "approved"
-                    else DIALOG_GAP
+                same_approved = (
+                    next_item["kind"] != "request"
+                    and self.last_dialog_state == "approved"
+                    and self.last_dialog_sender == next_item["sender"]
                 )
+                gap = SECRET_DIALOG_GAP if same_approved else DIALOG_GAP
                 pause = self.last_dialog + gap - time.time()
             if pause > 0:
                 time.sleep(pause)
@@ -439,22 +518,30 @@ class Gate:
             try:
                 self.handle(item)
             except Exception as error:
-                item["state"] = "failed"
+                with self.lock:
+                    item["secret_values"] = None
+                    item["state"] = "failed"
+                    item["decided_ts"] = time.time()
+                    self.last_dialog_state = "failed"
+                    self.last_dialog_sender = item["sender"]
                 log(f"failed {item['id']}: {type(error).__name__}")
             if item["state"] != "approved":
                 self.notify(item)
 
     def handle(self, item: dict):
-        host = self.resolve_host(item["ip"], item["label"])
-        item["host"] = host
         kind = item.get("kind", "request")
+        host = item.get("resolved_host") or self.resolve_host(item["ip"], item["label"])
+        item["host"] = host
         state, helper_out = self.ask(item, host)
-        self.last_dialog_state = state
+        with self.lock:
+            self.last_dialog_state = state
+            self.last_dialog_sender = item["sender"]
         self.count(item, state)
 
         if kind == "request":
             item["state"] = state
-            folder = self.record(item, host)
+            item["decided_ts"] = time.time()
+            folder = self.record(item, host, state=state)
             log(f"{item['state']} {item['id']} from {host}")
             if item["state"] == "approved":
                 item["last_activity"] = time.time()
@@ -463,15 +550,25 @@ class Gate:
 
         if kind == "secret-list-access":
             item["state"] = state
-            self.record(item, host)
+            item["decided_ts"] = time.time()
+            self.record(item, host, state=state)
             if state == "approved":
-                self._grant_list_access(host, item["agent"])
+                allow_key = item.get("allow_key")
+                if not allow_key:
+                    ident = self.resolve_identity(item["ip"], item["label"])
+                    if ident is None:
+                        item["state"] = "failed"
+                        log(f"failed secret-list-access {item['id']}: unresolved identity")
+                        return
+                    allow_key, host = ident
+                self._grant_list_access(allow_key, host, item["agent"])
             log(f"{item['state']} secret-list-access {item['id']} from {host}")
             return
 
         if state != "approved":
             item["state"] = state
-            self.record(item, host)
+            item["decided_ts"] = time.time()
+            self.record(item, host, state=state)
             log(f"{item['state']} secret {item['id']} from {host}")
             return
 
@@ -484,25 +581,30 @@ class Gate:
                 found, missing = self._fetch_external_secrets(item["names"])
         except Exception as error:
             item["state"] = "failed"
-            self.record(item, host)
+            item["decided_ts"] = time.time()
+            self.record(item, host, state="failed")
             log(f"failed secret {item['id']} from {host}: {type(error).__name__}")
             return
 
         if missing:
             item["missing"] = missing
             item["state"] = "missing"
-            self.record(item, host)
+            item["decided_ts"] = time.time()
+            self.record(item, host, state="missing")
             log(f"missing secret {item['id']} from {host}: {missing}")
             return
 
+        # Audit-commit BEFORE exposing secret_values to polling callers so approval.json always
+        # records "approved" and a git/disk error can never leave secrets pinned in RAM.
+        self.record(item, host, state="approved")
         with self.lock:
             item["secret_values"] = found
             item["secret_expires_at"] = time.time() + SECRET_CLAIM_TTL
+            item["decided_ts"] = time.time()
             item["state"] = "approved"
         timer = threading.Timer(SECRET_CLAIM_TTL, self._wipe_secret, args=(item["id"],))
         timer.daemon = True
         timer.start()
-        self.record(item, host)
         log(f"approved secret {item['id']} ({len(item['names'])}) from {host}")
 
     def ask(self, item: dict, host: str) -> tuple[str, str]:
@@ -547,11 +649,12 @@ class Gate:
                 "timeout_seconds": DIALOG_TIMEOUT,
             }
 
+        helper = self._helper_path()
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
             json.dump(prompt, file)
         try:
             res = subprocess.run(
-                [str(self.helper), file.name],
+                [str(helper), file.name],
                 capture_output=True,
                 text=True,
                 timeout=DIALOG_TIMEOUT + 120,
@@ -563,8 +666,9 @@ class Gate:
             stdout = ""
         finally:
             Path(file.name).unlink(missing_ok=True)
-            self.last_dialog = time.time()
-        return {0: "approved", 2: "expired"}.get(code, "denied"), stdout
+            with self.lock:
+                self.last_dialog = time.time()
+        return {0: "approved", 1: "denied", 2: "expired"}.get(code, "failed"), stdout
 
     # The agent hears about a denial, an expiry or a failure from the inbox itself, in fixed text;
     # an approval it hears about from the session that takes the request up.
@@ -596,41 +700,43 @@ class Gate:
                     self.cooldown_until[sender] = time.time() + COOLDOWN
                     log(f"{sender}: {DENIALS_MAX} denials in a row, cooling down {COOLDOWN} s")
 
-    def record(self, item: dict, host: str) -> Path:
+    def record(self, item: dict, host: str, state: str | None = None) -> Path:
+        recorded_state = state or item["state"]
         kind = item.get("kind", "request")
         folder = self.inbox / item["id"]
-        folder.mkdir()
-        if kind == "request":
-            name = "approved-request.txt" if item["state"] == "approved" else "request.txt"
-            (folder / name).write_text(item["request"] + "\n")
-            if item["details"]:
-                (folder / "agent-details.txt").write_text(item["details"])
-        approval: dict = {
-            "id": item["id"],
-            "state": item["state"],
-            "from": {
-                "address": item["ip"],
-                "node": host,
-                "agent": item["agent"] or None,
-                "reply_to": item["reply_to"] or None,
-            },
-            "received_at": item["received_at"],
-            "decided_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        }
-        if kind != "request":
-            approval["kind"] = kind
-            if kind == "secret":
-                approval["names"] = item["names"]
-                approval["reason"] = item["request"]
-                if item.get("missing"):
-                    approval["missing"] = item["missing"]
-            elif item["request"]:
-                approval["reason"] = item["request"]
-        (folder / "approval.json").write_text(json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
-        git(self.inbox, "add", item["id"])
-        label = kind if kind != "request" else ""
-        prefix = f"{item['state']} {label}".strip()
-        git(self.inbox, "commit", "-q", "-m", f"{prefix}: {item['id']} from {host}")
+        with self._inbox_lock():
+            folder.mkdir(exist_ok=True)
+            if kind == "request":
+                name = "approved-request.txt" if recorded_state == "approved" else "request.txt"
+                (folder / name).write_text(item["request"] + "\n")
+                if item["details"]:
+                    (folder / "agent-details.txt").write_text(item["details"])
+            approval: dict = {
+                "id": item["id"],
+                "state": recorded_state,
+                "from": {
+                    "address": item["ip"],
+                    "node": host,
+                    "agent": item["agent"] or None,
+                    "reply_to": item["reply_to"] or None,
+                },
+                "received_at": item["received_at"],
+                "decided_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            if kind != "request":
+                approval["kind"] = kind
+                if kind == "secret":
+                    approval["names"] = item["names"]
+                    approval["reason"] = item["request"]
+                    if item.get("missing"):
+                        approval["missing"] = item["missing"]
+                elif item["request"]:
+                    approval["reason"] = item["request"]
+            (folder / "approval.json").write_text(json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
+            git(self.inbox, "add", item["id"])
+            label = kind if kind != "request" else ""
+            prefix = f"{recorded_state} {label}".strip()
+            git(self.inbox, "commit", "-q", "-m", f"{prefix}: {item['id']} from {host}")
         return folder
 
     def dispatch(self, folder: Path):
@@ -638,26 +744,53 @@ class Gate:
         subprocess.run([*self.deliver, str(folder), message], check=True, capture_output=True, timeout=120)
 
 
+def atomic_write(path: Path, text: str):
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def git(repo: Path, *args: str):
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-def whois(ip: str) -> str:
+def whois_identity(ip: str) -> tuple[str, str] | None:
     now = time.time()
     with _whois_lock:
         cached = _whois_cache.get(ip)
-        if cached and now - cached[1] < WHOIS_CACHE_TTL:
-            return cached[0]
+        if cached and now - cached[2] < WHOIS_CACHE_TTL:
+            return cached[0], cached[1]
     try:
-        data = json.loads(subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=10).stdout)
-        node = data["Node"].get("ComputedName") or data["Node"]["Name"].split(".")[0]
+        proc = subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=10)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout)
+        node_info = data["Node"]
+        node = node_info.get("ComputedName") or node_info["Name"].split(".")[0]
+        stable = str(node_info.get("StableID") or node_info.get("ID") or node)
         user = data.get("UserProfile", {}).get("LoginName", "")
-        resolved = f"{node} ({user})" if user and "tagged" not in user else node
+        display = f"{node} ({user})" if user and "tagged" not in user else node
+        allow_key = f"tailnet:{stable}"
     except Exception:
-        resolved = ip
+        return None
+    finished = time.time()
     with _whois_lock:
-        _whois_cache[ip] = (resolved, now)
-    return resolved
+        if len(_whois_cache) >= WHOIS_CACHE_MAX:
+            _whois_cache.clear()
+        _whois_cache[ip] = (allow_key, display, finished)
+    return allow_key, display
+
+
+def whois(ip: str) -> str:
+    ident = whois_identity(ip)
+    return ident[1] if ident else ip
 
 
 def tailnet_address() -> str:
@@ -666,6 +799,38 @@ def tailnet_address() -> str:
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.split()[0]
         time.sleep(10)
+
+
+def _escape_req_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _codesign_requirement(identifier: str, sign_identity: str | None) -> str:
+    req = f'identifier "{_escape_req_string(identifier)}"'
+    if sign_identity:
+        if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
+            req += f' and certificate leaf = H"{sign_identity.lower()}"'
+        else:
+            req += f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+    return req
+
+
+def verify_helper(helper: Path, sign_identity: str | None = None, identifier: str = DEFAULT_IDENTIFIER) -> bool:
+    if not helper.is_file():
+        return False
+    req = _codesign_requirement(identifier, sign_identity)
+    verify = subprocess.run(
+        ["codesign", "--verify", "--strict", f"-R={req}", str(helper)],
+        capture_output=True,
+        text=True,
+    )
+    if verify.returncode != 0:
+        return False
+    info = subprocess.run(["codesign", "-dv", str(helper)], capture_output=True, text=True)
+    if info.returncode != 0:
+        return False
+    # Hardened Runtime prevents DYLD_INSERT_LIBRARIES and same-UID task_for_pid injection.
+    return "runtime" in (info.stderr or "")
 
 
 def build_helper(
@@ -682,11 +847,13 @@ def build_helper(
     hasher.update(identifier.encode())
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
-    if not helper.exists():
+    if not verify_helper(helper, sign_identity=sign_identity, identifier=identifier):
         helper.parent.mkdir(parents=True, exist_ok=True)
-        tmp = helper.with_suffix(".tmp")
-        subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
-        if sign_identity:
+        fd, tmp_name = tempfile.mkstemp(dir=str(helper.parent), prefix=".agent-inbox.")
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
             subprocess.run(
                 [
                     "codesign",
@@ -696,12 +863,15 @@ def build_helper(
                     "--identifier",
                     identifier,
                     "--sign",
-                    sign_identity,
+                    sign_identity or "-",
                     str(tmp),
                 ],
                 check=True,
             )
-        tmp.replace(helper)
+            os.replace(tmp, helper)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     return helper
 
 
@@ -720,8 +890,14 @@ def log(message: str):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
 
 
+class InboxHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
 def serve(gate: Gate, address: str, port: int, label: str | None):
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = HTTP_SOCKET_TIMEOUT
+
         def _read_json(self) -> tuple[dict | None, tuple[int, dict] | None]:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -729,37 +905,45 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
                 return None, (400, {"error": "invalid Content-Length"})
             if not 0 < length <= BODY_MAX:
                 return None, (413, {"error": f"body: 1..{BODY_MAX} bytes of JSON"})
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return None, (400, {"error": "truncated request body"})
             try:
-                body = json.loads(self.rfile.read(length))
-            except ValueError:
-                return None, (400, {"error": "body must be JSON"})
+                body = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None, (400, {"error": "body must be valid JSON"})
             if not isinstance(body, dict):
                 return None, (400, {"error": "body must be a JSON object"})
             return body, None
 
         def do_POST(self):
-            message = re.fullmatch(r"/requests/([0-9a-f-]+)/messages", self.path)
-            if self.path not in ("/requests", "/secrets", "/secrets/list-access") and not message:
+            path = urllib.parse.urlsplit(self.path).path
+            message = re.fullmatch(r"/requests/([0-9a-f-]+)/messages", path)
+            if path not in ("/requests", "/secrets", "/secrets/list-access") and not message:
                 return self.reply(404, {"error": "POST /requests, /requests/<id>/messages, /secrets, or /secrets/list-access"})
-            no_store = self.path.startswith("/secrets")
+            no_store = path.startswith("/secrets")
             body, err = self._read_json()
             if err:
                 return self.reply(*err, no_store=no_store)
             if message:
                 return self.reply(*gate.message(label or self.client_address[0], message[1], body))
-            if self.path == "/secrets":
+            if path == "/secrets":
                 return self.reply(*gate.submit_secret(self.client_address[0], label, body), no_store=True)
-            if self.path == "/secrets/list-access":
+            if path == "/secrets/list-access":
                 return self.reply(*gate.submit_secret_list_access(self.client_address[0], label, body), no_store=True)
             self.reply(*gate.submit(self.client_address[0], label, body))
 
         def do_GET(self):
-            if self.path == "/secrets":
+            parts = urllib.parse.urlsplit(self.path)
+            path = parts.path
+            if path == "/secrets":
                 return self.reply(*gate.get_secret_list(self.client_address[0], label), no_store=True)
-            secret_match = re.fullmatch(r"/secrets/([0-9a-f-]+)", self.path)
+            secret_match = re.fullmatch(r"/secrets/([0-9a-f-]+)", path)
             if secret_match:
-                return self.reply(*gate.secret_status(label or self.client_address[0], secret_match[1]), no_store=True)
-            match = re.fullmatch(r"/requests/([0-9a-f-]+)", self.path)
+                query = urllib.parse.parse_qs(parts.query)
+                token = (query.get("token") or [None])[0]
+                return self.reply(*gate.secret_status(label or self.client_address[0], secret_match[1], token), no_store=True)
+            match = re.fullmatch(r"/requests/([0-9a-f-]+)", path)
             if not match:
                 return self.reply(404, {"error": "GET /requests/<id>, /secrets, or /secrets/<id>"})
             self.reply(*gate.status(label or self.client_address[0], match[1]))
@@ -776,10 +960,12 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
             self.wfile.write(payload)
 
         def log_message(self, format, *args):
-            log(f"{self.client_address[0]} {format % args}")
+            # Strip query strings (e.g. ?token=...) so claim tokens never land in log files.
+            sanitized = tuple(re.sub(r"\?[^ ]*", "", str(a)) for a in args)
+            log(f"{self.client_address[0]} {format % sanitized}")
 
     log(f"listening on http://{address}:{port}/requests" + (f" as {label}" if label else ""))
-    http.server.ThreadingHTTPServer((address, port), Handler).serve_forever()
+    InboxHTTPServer((address, port), Handler).serve_forever()
 
 
 def deliverer(name: str) -> list[str]:
@@ -838,19 +1024,26 @@ def main():
     if args.no_tailnet and not args.listen:
         parser.error("--no-tailnet needs at least one --listen")
 
+    inbox = args.inbox.expanduser()
+    cache = args.cache.expanduser()
     if args.model:
         os.environ["AGENT_INBOX_MODEL"] = args.model
     copy = json.loads((HERE / "copy.json").read_text())[args.language]
-    prepare_inbox(args.inbox, args.icon)
-    helper = build_helper(HERE / "approve.swift", args.cache, sign_identity=args.sign_identity, identifier=args.sign_identifier)
+    prepare_inbox(inbox, args.icon)
+
+    def ensure_helper() -> Path:
+        return build_helper(HERE / "approve.swift", cache, sign_identity=args.sign_identity, identifier=args.sign_identifier)
+
+    helper = ensure_helper()
     gate = Gate(
-        args.inbox,
+        inbox,
         helper,
         deliverer(args.deliver),
         copy,
         tailnet=not args.no_tailnet,
         secret_backend=args.secret_backend,
         secret_service=args.secret_service,
+        ensure_helper=ensure_helper,
     )
     threading.Thread(target=gate.run, daemon=True).start()
     servers = [threading.Thread(target=serve, args=(gate, *split_listen(listen)), daemon=True) for listen in args.listen]

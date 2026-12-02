@@ -8,9 +8,14 @@
 }:
 let
   cfg = config.programs.agent-inbox-secret;
+  serverProvidesCli =
+    (config.services.agent-inbox.enable or false)
+    && (config.services.agent-inbox.secrets.enable or false);
   clientCli = pkgs.writeShellScriptBin "agent-inbox-secret" ''
     ${lib.optionalString (cfg.url != null) ''
-      export AGENT_INBOX_URL="''${AGENT_INBOX_URL:-${cfg.url}}"
+      if [ -z "''${AGENT_INBOX_URL:-}" ]; then
+        export AGENT_INBOX_URL=${lib.escapeShellArg cfg.url}
+      fi
     ''}
     exec ${pkgs.python3}/bin/python3 -I ${./agent-inbox-secret.py} "$@"
   '';
@@ -26,7 +31,7 @@ in
     };
   };
 
-  config = lib.mkIf (cfg.enable && !(config.services.agent-inbox.secrets.enable or false)) {
+  config = lib.mkIf (cfg.enable && !serverProvidesCli) {
     home.packages = [ clientCli ];
   };
 }

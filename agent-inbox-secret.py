@@ -10,17 +10,20 @@ Owner commands (macOS):
   agent-inbox-secret rm <name>
   agent-inbox-secret local-list
   agent-inbox-secret list-allowed
-  agent-inbox-secret revoke-list <host>
+  agent-inbox-secret revoke-list <host-or-key>
 """
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +34,10 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_IDENTIFIER = "nl.mthq.agent-inbox"
 LIST_ALLOW_FILE = "secret-list-allow.json"
 POLL_INTERVAL = 1.0
+POLL_RETRY_DEADLINE = 15.0
+
+# Never route loopback or tailnet secret traffic through HTTP_PROXY / system proxies.
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def fail(msg: str, code: int = 1):
@@ -67,7 +74,13 @@ def resolve_base_url(explicit: str | None) -> str:
     return "http://127.0.0.1:8740"
 
 
-def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: float = 30.0) -> tuple[int, dict]:
+def http_json(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    timeout: float = 30.0,
+    raise_on_network: bool = False,
+) -> tuple[int, dict]:
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -76,7 +89,7 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: 
         headers["Content-Length"] = str(len(data))
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as err:
@@ -86,15 +99,35 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: 
         except ValueError:
             parsed = {"error": raw.strip() or str(err)}
         return err.code, parsed
-    except urllib.error.URLError as err:
-        fail(f"cannot reach {url}: {err.reason}")
+    except (urllib.error.URLError, OSError) as err:
+        if raise_on_network:
+            raise
+        reason = getattr(err, "reason", err)
+        fail(f"cannot reach {url}: {reason}")
         raise AssertionError("unreachable")
 
 
 def poll_secret_request(base_url: str, poll_path: str) -> dict:
     url = f"{base_url}{poll_path}"
+    error_since: float | None = None
     while True:
-        status, data = http_json(url, method="GET")
+        try:
+            status, data = http_json(url, method="GET", raise_on_network=True)
+        except (urllib.error.URLError, OSError) as err:
+            if error_since is None:
+                error_since = time.time()
+            if time.time() - error_since >= POLL_RETRY_DEADLINE:
+                fail(f"lost connection while polling: {getattr(err, 'reason', err)}")
+            time.sleep(POLL_INTERVAL)
+            continue
+        if status >= 500:
+            if error_since is None:
+                error_since = time.time()
+            if time.time() - error_since >= POLL_RETRY_DEADLINE:
+                fail(f"poll failed ({status}): {data.get('error', data)}")
+            time.sleep(POLL_INTERVAL)
+            continue
+        error_since = None
         if status != 200:
             fail(f"poll failed ({status}): {data.get('error', data)}")
         state = data.get("state")
@@ -119,7 +152,11 @@ def request_secrets(base_url: str, names: list[str], reason: str, agent: str, re
     result = poll_secret_request(base_url, data["poll"])
     state = result.get("state")
     if state == "approved" and isinstance(result.get("secrets"), dict):
-        return result["secrets"]
+        values = result["secrets"]
+        missing = [n for n in names if n not in values or not isinstance(values[n], str)]
+        if missing:
+            fail(f"server response omitted requested secret(s): {', '.join(missing)}")
+        return values
     if state == "missing":
         fail(f"secret(s) not found in backend: {', '.join(result.get('missing') or [])}", code=44)
     fail(f"secret request ended with state: {state}")
@@ -199,12 +236,36 @@ def cmd_list(args):
             print(name)
 
 
+def _escape_req_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _verify_helper(helper: Path, sign_identity: str | None, identifier: str) -> bool:
+    if not helper.is_file():
+        return False
+    req = f'identifier "{_escape_req_string(identifier)}"'
+    if sign_identity:
+        if re.fullmatch(r"[0-9A-Fa-f]{40}", sign_identity):
+            req += f' and certificate leaf = H"{sign_identity.lower()}"'
+        else:
+            req += f' and certificate leaf[subject.CN] = "{_escape_req_string(sign_identity)}"'
+    verify = subprocess.run(
+        ["codesign", "--verify", "--strict", f"-R={req}", str(helper)],
+        capture_output=True,
+        text=True,
+    )
+    if verify.returncode != 0:
+        return False
+    info = subprocess.run(["codesign", "-dv", str(helper)], capture_output=True, text=True)
+    return info.returncode == 0 and "runtime" in (info.stderr or "")
+
+
 def ensure_local_helper(args) -> Path:
-    src_dir = Path(args.src or os.environ.get("AGENT_INBOX_SRC") or str(HERE))
+    src_dir = Path(args.src or os.environ.get("AGENT_INBOX_SRC") or str(HERE)).expanduser()
     source = src_dir / "approve.swift"
     if not source.exists():
         fail(f"approve.swift not found in {src_dir}")
-    cache = Path(args.cache or os.environ.get("AGENT_INBOX_CACHE") or str(Path.home() / ".cache" / "agent-inbox"))
+    cache = Path(args.cache or os.environ.get("AGENT_INBOX_CACHE") or str(Path.home() / ".cache" / "agent-inbox")).expanduser()
     sign_identity = args.sign_identity if args.sign_identity is not None else os.environ.get("AGENT_INBOX_SIGN_IDENTITY") or None
     identifier = args.sign_identifier or os.environ.get("AGENT_INBOX_SIGN_IDENTIFIER") or DEFAULT_IDENTIFIER
 
@@ -216,16 +277,13 @@ def ensure_local_helper(args) -> Path:
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
 
-    needs_build = not helper.exists()
-    if not needs_build and sign_identity:
-        verify = subprocess.run(["codesign", "--verify", "--strict", str(helper)], capture_output=True)
-        if verify.returncode != 0:
-            needs_build = True
-    if needs_build:
+    if not _verify_helper(helper, sign_identity, identifier):
         helper.parent.mkdir(parents=True, exist_ok=True)
-        tmp = helper.with_suffix(".tmp")
-        subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
-        if sign_identity:
+        fd, tmp_name = tempfile.mkstemp(dir=str(helper.parent), prefix=".agent-inbox.")
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
             subprocess.run(
                 [
                     "codesign",
@@ -235,12 +293,15 @@ def ensure_local_helper(args) -> Path:
                     "--identifier",
                     identifier,
                     "--sign",
-                    sign_identity,
+                    sign_identity or "-",
                     str(tmp),
                 ],
                 check=True,
             )
-        tmp.replace(helper)
+            os.replace(tmp, helper)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     return helper
 
 
@@ -249,7 +310,20 @@ def secret_service(args) -> str:
 
 
 def inbox_dir(args) -> Path:
-    return Path(args.inbox or os.environ.get("AGENT_INBOX_INBOX") or str(Path.home() / "inbox"))
+    return Path(args.inbox or os.environ.get("AGENT_INBOX_INBOX") or str(Path.home() / "inbox")).expanduser()
+
+
+def atomic_write(path: Path, text: str):
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def cmd_set(args):
@@ -301,30 +375,44 @@ def cmd_local_list(args):
 def cmd_list_allowed(args):
     path = inbox_dir(args) / LIST_ALLOW_FILE
     if not path.exists():
-        print("[]" if args.json else "(no hosts authorized to list secrets)")
+        print("{}" if args.json else "(no hosts authorized to list secrets)")
         return
     data = json.loads(path.read_text())
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True))
     else:
-        for host, meta in sorted(data.items()):
-            print(f"{host}\t(approved {meta.get('approved_at', '?')})")
+        for key, meta in sorted(data.items()):
+            host = meta.get("host") or key
+            print(f"{key}\t{host}\t(approved {meta.get('approved_at', '?')})")
 
 
 def cmd_revoke_list(args):
     inbox = inbox_dir(args)
     path = inbox / LIST_ALLOW_FILE
-    if not path.exists():
-        fail(f"host '{args.host}' is not in {path}")
-    data = json.loads(path.read_text())
-    if args.host not in data:
-        fail(f"host '{args.host}' is not in {path}")
-    del data[args.host]
-    path.write_text(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-    if (inbox / ".git").exists():
-        subprocess.run(["git", "-C", str(inbox), "add", LIST_ALLOW_FILE], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(inbox), "commit", "-q", "-m", f"revoke secret list: {args.host}"], check=True, capture_output=True)
-    print(f"revoked secret list access for '{args.host}'")
+    lock_dir = inbox / ".git" if (inbox / ".git").is_dir() else inbox
+    lock_path = lock_dir / "agent-inbox.lock"
+    with open(lock_path, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if not path.exists():
+                fail(f"host '{args.host}' is not in {path}")
+            data = json.loads(path.read_text())
+            keys = [args.host] if args.host in data else [k for k, v in data.items() if isinstance(v, dict) and v.get("host") == args.host]
+            if not keys:
+                fail(f"host '{args.host}' is not in {path}")
+            for key in keys:
+                del data[key]
+            atomic_write(path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+            if (inbox / ".git").exists():
+                subprocess.run(["git", "-C", str(inbox), "add", LIST_ALLOW_FILE], check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "-C", str(inbox), "commit", "-q", "-m", f"revoke secret list: {args.host}"],
+                    check=True,
+                    capture_output=True,
+                )
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    print(f"revoked secret list access for '{args.host}' ({', '.join(keys)})")
 
 
 def add_local_args(sub):
@@ -386,7 +474,7 @@ def main():
     p_allowed.set_defaults(func=cmd_list_allowed)
 
     p_revoke = sub.add_parser("revoke-list", help="Revoke a host's permission to list secret names (local Mac only)")
-    p_revoke.add_argument("host", help="Host name as shown in list-allowed")
+    p_revoke.add_argument("host", help="Host name or allowlist key as shown in list-allowed")
     p_revoke.add_argument("--inbox", default=None)
     p_revoke.set_defaults(func=cmd_revoke_list)
 
