@@ -2,7 +2,7 @@
 
 # macos-agent-inbox
 
-Coding agents on remote machines sometimes need something only your Mac can do: open a tunnel from it, run a test on macOS, use your logged-in browser, or fetch a local file. `agent-inbox` runs an HTTP endpoint on your Mac, prompts you for Touch ID approval on each request, commits every decision to a git repository, and hands approved requests to a local agent session.
+Coding agents on remote machines sometimes need something only your Mac can do: open a tunnel from it, run a test on macOS, use your logged-in browser, or fetch a local file. `agent-inbox` runs an HTTP endpoint on your Mac, prompts you for Touch ID approval on each request, records every decision as files in an inbox folder, and hands approved requests to a local agent session.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dialog-dark.png">
@@ -14,7 +14,7 @@ Coding agents on remote machines sometimes need something only your Mac can do: 
 1. A remote agent POSTs JSON (`request`, plus optional `agent` and `details`) to `http://<mac>:8740/requests` over Tailscale, or to `http://127.0.0.1:8740/requests` over a reverse SSH tunnel. It gets `202` with a poll path.
 2. `agent-inbox` opens a window showing `Inbox request from <agent> @ <machine>`, the exact `request` text in a box, and the Touch ID sensor embedded in the same window.
 3. Touch ID approves. Pressing Escape or clicking Deny rejects. No answer within 2 minutes expires the request. Losing focus pauses Touch ID without cancelling the dialog and resumes when the window is active again. When Touch ID is unavailable (clamshell mode, or a keyboard without Touch ID), macOS falls back to the system password prompt.
-4. The decision is committed to the inbox git repository (default `~/inbox`) under a folder for that request.
+4. The decision is written to the inbox folder (default `~/inbox`), in a folder for that request.
 5. If approved, the configured deliverer invokes a local agent session with that folder path and a fixed hand-off message, and that session answers the agent. If denied, expired or failed, and the agent gave a `reply_to` hc terminal, `agent-inbox` sends it a fixed notice there that says the owner stopped it in the dialog, so no session saw it. When the session stops or waits after an approval, it tells the agent so itself, starting with `agent-inbox session:`. The agent can also poll `GET /requests/<id>`.
 
 ## Security model
@@ -33,7 +33,6 @@ Coding agents on remote machines sometimes need something only your Mac can do: 
 - macOS with Xcode Command Line Tools (`swiftc` compiles `approve.swift` into `~/.cache/agent-inbox/<hash>/agent-inbox` on first start; the binary name makes macOS identify the program as `agent-inbox` in the Touch ID prompt)
 - Tailscale for the default tailnet listener (optional if you set `tailnet = false` and use only SSH tunnels)
 - `hc` (herdr-core) and `claude` for the default `hc` deliverer, or `claude` alone for `claude-print`
-- `git` configured with `user.name` and `user.email` so commits in the inbox repo succeed
 
 ### Home Manager
 
@@ -72,7 +71,7 @@ Options in `module.nix`:
 | `port` | `8740` | Port on the Mac's tailnet IPv4 address (and loopback when `local = true`) |
 | `tailnet` | `true` | Listen on the tailnet address and identify senders via `tailscale whois` |
 | `local` | `false` | Also listen on `127.0.0.1:<port>` so local agents on this Mac work even offline |
-| `inbox` | `~/inbox` | Git repository storing all requests and decisions |
+| `inbox` | `~/inbox` | Folder storing all requests and decisions; the agent session works here |
 | `deliver` | `"hc"` | Deliverer name (`hc`, `claude-print`) or executable path |
 | `model` | `null` | Model for the agent session (`claude --model`, e.g. `"opus"`); `null` keeps claude's default |
 | `language` | `"en"` | Language for the dialog and hand-off message (`en` or `nl`) |
@@ -197,16 +196,16 @@ agent-inbox-secret revoke-list buildbox
 
 See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
 
-## Files in the inbox repo
+## Files in the inbox
 
-On startup, `agent-inbox` initializes a git repository at the inbox path (default `~/inbox`) and commits `icon.svg`. Every decided request is committed in its own folder named `<YYYYMMDD-HHMMSS>-<6-hex>/`:
+`agent-inbox` only writes files; it does not version them. For a history, put the inbox folder in a git repository of your own and commit it when you like (ignore `.agent-inbox.lock`, the lock that serializes the daemon's writes). On startup it writes `icon.svg` to the inbox. Every decided request gets its own folder named `<YYYYMMDD-HHMMSS>-<6-hex>/`:
 
 - `approved-request.txt` (when approved) or `request.txt` (when denied or expired): the exact `request` text.
 - `agent-details.txt`: the `details` text, created only when non-empty.
 - `approval.json`: `id`, `state`, `from` (`address`, `node`, `agent`, `reply_to`), `received_at`, and `decided_at`.
 - `messages/NNN-agent.txt`: each message from the sender during the conversation.
 - `closed`: written by the session when it is done; ends the conversation.
-- `session.txt`: output written by the `claude-print` deliverer (not committed).
+- `session.txt`: output written by the `claude-print` deliverer.
 
 ## License
 

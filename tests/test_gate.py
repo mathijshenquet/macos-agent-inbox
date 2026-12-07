@@ -4,7 +4,6 @@ deliverer that records what it was given. Run: python3 -m unittest discover test
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -23,9 +22,6 @@ class GateTest(unittest.TestCase):
         self.work = Path(tempfile.mkdtemp())
         self.inbox = self.work / "inbox"
         self.inbox.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.inbox)], check=True)
-        subprocess.run(["git", "-C", str(self.inbox), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(self.inbox), "config", "user.name", "test"], check=True)
         self.approver = self.work / "approve"
         self.approver.write_text("#!/bin/sh\nexit ${APPROVE_CODE:-0}\n")
         self.approver.chmod(0o755)
@@ -59,6 +55,13 @@ class GateTest(unittest.TestCase):
         [handoff] = self.deliveries()
         self.assertIsNone(handoff["event"])
         self.assertIn(f"{self.inbox / id}/", handoff["text"])
+
+    def test_inbox_is_plain_files(self):
+        # Versioning the inbox is up to whoever hosts the folder; the daemon only writes files.
+        id = self.submit_and_decide(0)
+        self.gate.message("box", id, {"message": "hi"})
+        self.assertFalse((self.inbox / ".git").exists())
+        self.assertTrue((self.inbox / id / "approval.json").exists())
 
     def test_message_reaches_the_session_as_one_headed_turn(self):
         id = self.submit_and_decide(0)

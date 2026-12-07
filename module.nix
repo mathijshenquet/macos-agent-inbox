@@ -69,7 +69,7 @@ in
     inbox = lib.mkOption {
       type = lib.types.str;
       default = "${home}/inbox";
-      description = "Git repo that records every request and decision; the agent session works here.";
+      description = "Folder that records every request and decision as files; the agent session works here.";
     };
     deliver = lib.mkOption {
       type = lib.types.str;
@@ -132,7 +132,7 @@ in
         "/usr/bin"
         "/bin"
       ];
-      description = "PATH for the agent: where git, tailscale, swiftc (Xcode), codesign, hc and claude are found.";
+      description = "PATH for the agent: where tailscale, swiftc (Xcode), codesign, hc and claude are found.";
     };
     tunnels = lib.mkOption {
       default = { };

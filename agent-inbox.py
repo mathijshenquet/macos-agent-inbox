@@ -68,6 +68,8 @@ WHOIS_CACHE_TTL = 60
 WHOIS_CACHE_MAX = 256
 REQUEST_RETENTION = 7200
 LIST_ALLOW_FILE = "secret-list-allow.json"
+# Serializes inbox writes across daemon processes; a dotfile, so a repo holding the inbox can ignore it.
+LOCK_FILE = ".agent-inbox.lock"
 DEFAULT_IDENTIFIER = "nl.mthq.agent-inbox"
 HTTP_SOCKET_TIMEOUT = 15
 
@@ -128,7 +130,7 @@ class Gate:
         self.secret_env_file = secret_env_file
         self.secret_backend_cmd = secret_backend_command(secret_backend) if secret_backend and secret_backend != "keychain" else None
         self.lock = threading.Condition()
-        self.git_lock = threading.Lock()
+        self.inbox_thread_lock = threading.Lock()
         self.requests: dict[str, dict] = {}
         self.queue: list[str] = []
         self.denials: dict[str, int] = {}
@@ -139,9 +141,8 @@ class Gate:
 
     @contextmanager
     def _inbox_lock(self):
-        with self.git_lock:
-            lock_dir = self.inbox / ".git" if (self.inbox / ".git").is_dir() else self.inbox
-            lock_path = lock_dir / "agent-inbox.lock"
+        with self.inbox_thread_lock:
+            lock_path = self.inbox / LOCK_FILE
             with open(lock_path, "a+") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 try:
@@ -192,8 +193,6 @@ class Gate:
             }
             path = self._allowlist_path()
             atomic_write(path, json.dumps(allow, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-            git(self.inbox, "add", LIST_ALLOW_FILE)
-            git(self.inbox, "commit", "-q", "-m", f"allow secret list: {host}")
 
     def _backend_env(self) -> dict[str, str]:
         env = {**os.environ, "AGENT_INBOX_SECRET_SERVICE": self.secret_service}
@@ -523,8 +522,6 @@ class Gate:
         with self._inbox_lock():
             (folder / "messages").mkdir(exist_ok=True)
             (folder / "messages" / f"{number:03d}-agent.txt").write_text(text + "\n")
-            git(self.inbox, "add", id)
-            git(self.inbox, "commit", "-q", "-m", f"message {number}: {id} from {item['host']}")
         turn = self.copy["message"].format(host=item["host"], id=id, message=text)
         try:
             subprocess.run(
@@ -641,8 +638,8 @@ class Gate:
             log(f"missing secret {item['id']} from {host}: {missing}")
             return
 
-        # Audit-commit BEFORE exposing secret_values to polling callers so approval.json always
-        # records "approved" and a git/disk error can never leave secrets pinned in RAM.
+        # Record BEFORE exposing secret_values to polling callers so approval.json always
+        # records "approved" and a disk error can never leave secrets pinned in RAM.
         self.record(item, host, state="approved")
         with self.lock:
             item["secret_values"] = found
@@ -798,10 +795,6 @@ class Gate:
                 elif item["request"]:
                     approval["reason"] = item["request"]
             (folder / "approval.json").write_text(json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
-            git(self.inbox, "add", item["id"])
-            label = kind if kind != "request" else ""
-            prefix = f"{recorded_state} {label}".strip()
-            git(self.inbox, "commit", "-q", "-m", f"{prefix}: {item['id']} from {host}")
         return folder
 
     def dispatch(self, folder: Path):
@@ -849,10 +842,6 @@ def atomic_write(path: Path, text: str):
     except Exception:
         Path(tmp_name).unlink(missing_ok=True)
         raise
-
-
-def git(repo: Path, *args: str):
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
 def whois_identity(ip: str) -> tuple[str, str] | None:
@@ -1007,13 +996,9 @@ def build_helper(
 
 def prepare_inbox(inbox: Path, icon: Path):
     inbox.mkdir(exist_ok=True)
-    if not (inbox / ".git").exists():
-        git(inbox, "init", "-q")
     target = inbox / "icon.svg"
     if not target.exists() or target.read_bytes() != icon.read_bytes():
         target.write_bytes(icon.read_bytes())
-        git(inbox, "add", "icon.svg")
-        git(inbox, "commit", "-q", "-m", "inbox icon")
 
 
 def log(message: str):
