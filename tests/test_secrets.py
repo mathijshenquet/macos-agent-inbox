@@ -28,9 +28,6 @@ agent_inbox.log = lambda message: None
 def make_inbox(work: Path) -> Path:
     inbox = work / "inbox"
     inbox.mkdir()
-    subprocess.run(["git", "init", "-q", str(inbox)], check=True)
-    subprocess.run(["git", "-C", str(inbox), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(inbox), "config", "user.name", "test"], check=True)
     return inbox
 
 
@@ -167,10 +164,10 @@ class SecretsGateTest(unittest.TestCase):
         self.assertNotIn("wandb-super-secret", approval)
         self.assertNotIn("near-super-secret", approval)
         self.assertNotIn(token, approval)
-        git_log = subprocess.run(["git", "-C", str(self.inbox), "log", "-p"], capture_output=True, text=True, check=True).stdout
-        self.assertNotIn("wandb-super-secret", git_log)
-        self.assertNotIn("near-super-secret", git_log)
-        self.assertNotIn(token, git_log)
+        on_disk = "".join(p.read_text(errors="replace") for p in self.inbox.rglob("*") if p.is_file())
+        self.assertNotIn("wandb-super-secret", on_disk)
+        self.assertNotIn("near-super-secret", on_disk)
+        self.assertNotIn(token, on_disk)
 
     def test_unclaimed_secret_expires(self):
         _, reply = self.gate.submit_secret("127.0.0.1", "box", {"name": "wandb-api-key", "reason": "test"})
