@@ -48,8 +48,8 @@ REQUEST_MAX = 400
 REQUEST_MAX_NEWLINES = 12
 DETAILS_MAX = 16 * 1024
 BODY_MAX = 32 * 1024
-DIALOG_GAP = 120
-SECRET_DIALOG_GAP = 5
+DIALOG_GAP = 5
+DENIAL_GAP = 120
 DENIALS_MAX = 3
 COOLDOWN = 600
 QUEUE_MAX = 5
@@ -137,7 +137,6 @@ class Gate:
         self.cooldown_until: dict[str, float] = {}
         self.last_dialog = 0.0
         self.last_dialog_state = ""
-        self.last_dialog_sender = ""
 
     @contextmanager
     def _inbox_lock(self):
@@ -269,9 +268,9 @@ class Gate:
             if wait > 0:
                 return 429, {"error": f"{DENIALS_MAX} denials in a row: cooling down", "retry_after": int(wait) + 1}
             if any(existing["sender"] == sender and existing["state"] in ("queued", "asking") for existing in self.requests.values()):
-                return 429, {"error": "this sender already has a request waiting", "retry_after": SECRET_DIALOG_GAP if item["kind"] != "request" else DIALOG_GAP}
+                return 429, {"error": "this sender already has a request waiting", "retry_after": DIALOG_TIMEOUT}
             if len(self.queue) >= QUEUE_MAX:
-                return 429, {"error": "queue full", "retry_after": DIALOG_GAP}
+                return 429, {"error": "queue full", "retry_after": DIALOG_TIMEOUT}
             id = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
             item["id"] = id
             item["sender"] = sender
@@ -542,13 +541,7 @@ class Gate:
             with self.lock:
                 while not self.queue:
                     self.lock.wait()
-                next_item = self.requests[self.queue[0]]
-                same_approved = (
-                    next_item["kind"] != "request"
-                    and self.last_dialog_state == "approved"
-                    and self.last_dialog_sender == next_item["sender"]
-                )
-                gap = SECRET_DIALOG_GAP if same_approved else DIALOG_GAP
+                gap = DENIAL_GAP if self.last_dialog_state == "denied" else DIALOG_GAP
                 pause = self.last_dialog + gap - time.time()
             if pause > 0:
                 time.sleep(pause)
@@ -563,7 +556,6 @@ class Gate:
                     item["state"] = "failed"
                     item["decided_ts"] = time.time()
                     self.last_dialog_state = "failed"
-                    self.last_dialog_sender = item["sender"]
                 log(f"failed {item['id']}: {type(error).__name__}")
             if item["state"] != "approved":
                 self.notify(item)
@@ -575,7 +567,6 @@ class Gate:
         state, helper_out = self.ask(item, host)
         with self.lock:
             self.last_dialog_state = state
-            self.last_dialog_sender = item["sender"]
         self.count(item, state)
 
         if kind == "request":
