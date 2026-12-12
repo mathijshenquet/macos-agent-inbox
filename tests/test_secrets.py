@@ -400,8 +400,8 @@ class SecretsHttpAndCliTest(unittest.TestCase):
             secret_backend="keychain",
             secret_service="test-svc",
         )
-        self._orig_secret_gap = agent_inbox.SECRET_DIALOG_GAP
-        agent_inbox.SECRET_DIALOG_GAP = 0
+        self._orig_secret_gap = agent_inbox.DIALOG_GAP
+        agent_inbox.DIALOG_GAP = 0
 
         os.environ["APPROVE_CODE"] = "0"
         threading.Thread(target=self.gate.run, daemon=True).start()
@@ -420,7 +420,7 @@ class SecretsHttpAndCliTest(unittest.TestCase):
                 time.sleep(0.05)
 
     def tearDown(self):
-        agent_inbox.SECRET_DIALOG_GAP = self._orig_secret_gap
+        agent_inbox.DIALOG_GAP = self._orig_secret_gap
         os.environ.pop("APPROVE_CODE", None)
 
     def run_cli(self, *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
