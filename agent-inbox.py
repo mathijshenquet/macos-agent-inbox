@@ -49,7 +49,6 @@ REQUEST_MAX_NEWLINES = 12
 DETAILS_MAX = 16 * 1024
 BODY_MAX = 32 * 1024
 DIALOG_GAP = 5
-DENIAL_GAP = 120
 DENIALS_MAX = 3
 COOLDOWN = 600
 QUEUE_MAX = 5
@@ -136,7 +135,6 @@ class Gate:
         self.denials: dict[str, int] = {}
         self.cooldown_until: dict[str, float] = {}
         self.last_dialog = 0.0
-        self.last_dialog_state = ""
 
     @contextmanager
     def _inbox_lock(self):
@@ -541,8 +539,7 @@ class Gate:
             with self.lock:
                 while not self.queue:
                     self.lock.wait()
-                gap = DENIAL_GAP if self.last_dialog_state == "denied" else DIALOG_GAP
-                pause = self.last_dialog + gap - time.time()
+                pause = self.last_dialog + DIALOG_GAP - time.time()
             if pause > 0:
                 time.sleep(pause)
             with self.lock:
@@ -555,7 +552,6 @@ class Gate:
                     item["secret_values"] = None
                     item["state"] = "failed"
                     item["decided_ts"] = time.time()
-                    self.last_dialog_state = "failed"
                 log(f"failed {item['id']}: {type(error).__name__}")
             if item["state"] != "approved":
                 self.notify(item)
@@ -565,8 +561,6 @@ class Gate:
         host = item.get("resolved_host") or self.resolve_host(item["ip"], item["label"])
         item["host"] = host
         state, helper_out = self.ask(item, host)
-        with self.lock:
-            self.last_dialog_state = state
         self.count(item, state)
 
         if kind == "request":
