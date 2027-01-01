@@ -8,15 +8,22 @@
 //   approve <prompt.json>
 //     prompt.json: {"title", "request", "reason", "hint", "deny", "timeout_seconds",
 //                   optional "secrets": [...], optional "secrets_label": "...",
-//                   optional "keychain_service": "..."}
+//                   optional "keychain_service": "...",
+//                   optional "file", "file_size", "file_label", "confirm"}
+//     With "confirm" the window approves with that button instead of Touch ID (opening a
+//     file to sign gives nothing away; sending it back does, and takes Touch ID in the panel).
 //     When both "secrets" and "keychain_service" are set, reads those exact items from
 //     macOS Keychain ONLY after Touch ID succeeds and writes {"secrets", "missing"} JSON
 //     to stdout.
 //   approve keychain list <service>
 //   approve keychain set <service> <name>   (reads secret value from stdin; requires Touch ID)
 //   approve keychain rm <service> <name>    (requires Touch ID)
+//   approve panel <panel.json>
+//     A floating panel next to a file an agent asked you to sign: it shows whether the file
+//     changed since it opened, and exits 0 once you send it back with Touch ID, 1 on Cancel.
 
 import AppKit
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
@@ -269,6 +276,255 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "keychain" {
     }
 }
 
+struct PanelSpec: Decodable {
+    let title: String
+    let subtitle: String
+    let icon: String?
+    let request: String
+    let file: String
+    let original_sha256: String
+    let open: [String]
+    let app: String?
+    let reason: String
+    let send: String
+    let cancel: String
+    let reopen: String
+    let changed: String
+    let unchanged: String
+    let save_hint: String
+    let unchanged_confirm: String
+    let unchanged_send: String
+    let keep_editing: String
+}
+
+func fileSHA256(_ path: String) -> String? {
+    guard let data = FileManager.default.contents(atPath: path) else { return nil }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func panelLabel(_ text: String, size: CGFloat, width: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: text)
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.textColor = color
+    field.isSelectable = true
+    field.preferredMaxLayoutWidth = width
+    return field
+}
+
+// The app's AppleScript standard suite, for the open document at `path`: nil when the app is not
+// running, does not answer, or the owner did not allow agent-inbox to control it.
+func documentScript(app: String, path: String, _ command: String, _ tail: String = "") -> NSAppleEventDescriptor? {
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: app).isEmpty else { return nil }
+    let quoted = path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let source = "tell application id \"\(app)\" to \(command) (every document whose path is \"\(quoted)\") \(tail)"
+    var error: NSDictionary?
+    let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+    if let error { stderr("apple events to \(app): \(error)\n") }
+    return error == nil ? result : nil
+}
+
+@MainActor final class FilePanel: NSObject {
+    let spec: PanelSpec
+    let status: NSTextField
+    var stamp: (Date, Int)?
+    var changed = false
+    var context: LAContext?
+
+    init(spec: PanelSpec, status: NSTextField) {
+        self.spec = spec
+        self.status = status
+    }
+
+    // Hashes the file again only when its modification time or size moved.
+    func refresh() {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: spec.file)
+        let modified = attrs?[.modificationDate] as? Date ?? .distantPast
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? -1
+        if let last = stamp, last.0 == modified, last.1 == size { return }
+        stamp = (modified, size)
+        changed = fileSHA256(spec.file).map { $0 != spec.original_sha256 } ?? false
+        status.stringValue = changed ? "● \(spec.changed)" : "○ \(spec.unchanged)"
+        status.textColor = changed ? .systemGreen : .secondaryLabelColor
+    }
+
+    // The path the app reports for its document: realpath(3), as Preview reports /private/tmp/...
+    // (Foundation's resolvingSymlinksInPath strips /private, and then no document matches).
+    var documentPath: String {
+        guard let resolved = realpath(spec.file, nil) else { return spec.file }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    var editor: String? {
+        spec.app ?? NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: spec.file))
+            .flatMap { Bundle(url: $0)?.bundleIdentifier }
+    }
+
+    // What goes back is what is on disk, so get the app's pending edits there first: a coordinated
+    // read asks file presenters (an autosaving NSDocument such as Preview's) to save, and a document
+    // that still reports `modified` is saved over Apple Events.
+    func flush() {
+        var error: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: URL(fileURLWithPath: spec.file), options: [], error: &error) { _ in }
+        if let app = editor,
+           let modified = documentScript(app: app, path: documentPath, "get modified of"),
+           (1...max(modified.numberOfItems, 1)).contains(where: { modified.atIndex($0)?.booleanValue == true })
+        {
+            _ = documentScript(app: app, path: documentPath, "save")
+        }
+    }
+
+    @objc func send(_ sender: Any?) {
+        guard context == nil else { return }
+        flush()
+        stamp = nil
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        if !changed {
+            let alert = NSAlert()
+            alert.messageText = spec.unchanged_confirm
+            alert.addButton(withTitle: spec.keep_editing)
+            alert.addButton(withTitle: spec.unchanged_send)
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        let context = LAContext()
+        self.context = context
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: spec.reason) { success, error in
+            DispatchQueue.main.async { @MainActor in
+                if success {
+                    // Close it, saving, before the daemon reads the file: an edit made after Touch ID
+                    // still lands, and nothing edits the file once it has gone back.
+                    if let app = self.editor {
+                        _ = documentScript(app: app, path: self.documentPath, "close", "saving yes")
+                    }
+                    exit(0)
+                }
+                stderr("touch id: \(error?.localizedDescription ?? "?")\n")
+                self.context = nil
+            }
+        }
+    }
+
+    @objc func cancel(_ sender: Any?) {
+        exit(1)
+    }
+
+    @objc func reopen(_ sender: Any?) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: spec.open[0])
+        process.arguments = Array(spec.open.dropFirst())
+        try? process.run()
+    }
+}
+
+@MainActor func runPanel(_ spec: PanelSpec) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let width: CGFloat = 320
+
+    let status = panelLabel("", size: 12, width: width, weight: .medium)
+    let controller = FilePanel(spec: spec, status: status)
+    controller.refresh()
+
+    let headerText = NSStackView(views: [
+        panelLabel(spec.title, size: 13, width: width - 40, weight: .semibold),
+        panelLabel(spec.subtitle, size: 11, width: width - 40, color: .secondaryLabelColor),
+    ])
+    headerText.orientation = .vertical
+    headerText.alignment = .leading
+    headerText.spacing = 1
+    var header: NSView = headerText
+    if let path = spec.icon, let image = NSImage(contentsOfFile: path) {
+        let iconView = NSImageView(image: image)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 28),
+            iconView.heightAnchor.constraint(equalToConstant: 28),
+        ])
+        let row = NSStackView(views: [iconView, headerText])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        header = row
+    }
+
+    let request = panelLabel(spec.request, size: 11.5, width: width, color: .secondaryLabelColor)
+    request.maximumNumberOfLines = 4
+    let hint = panelLabel(spec.save_hint, size: 11, width: width, color: .tertiaryLabelColor)
+
+    let reopen = NSButton(title: spec.reopen, target: controller, action: #selector(FilePanel.reopen(_:)))
+    reopen.isBordered = false
+    reopen.contentTintColor = .linkColor
+    let cancel = NSButton(title: spec.cancel, target: controller, action: #selector(FilePanel.cancel(_:)))
+    let send = NSButton(title: spec.send, target: controller, action: #selector(FilePanel.send(_:)))
+    send.bezelColor = .controlAccentColor
+    for button in [reopen, cancel, send] {
+        // Never the keyboard focus: typing in the document must not press one.
+        button.refusesFirstResponder = true
+    }
+    let spacer = NSView()
+    spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let buttons = NSStackView(views: [reopen, spacer, cancel, send])
+    buttons.orientation = .horizontal
+    buttons.spacing = 8
+    buttons.translatesAutoresizingMaskIntoConstraints = false
+    buttons.widthAnchor.constraint(equalToConstant: width).isActive = true
+
+    let stack = NSStackView(views: [header, request, status, hint, buttons])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 8
+    stack.setCustomSpacing(12, after: hint)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    let content = NSView()
+    content.addSubview(stack)
+    NSLayoutConstraint.activate([
+        stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+        stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+        stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+        stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+    ])
+
+    let window = NSPanel(
+        contentRect: .zero,
+        styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false
+    )
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.level = .floating
+    window.hidesOnDeactivate = false
+    window.isMovableByWindowBackground = true
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.contentView = content
+    window.setContentSize(content.fittingSize)
+    if let screen = NSScreen.main {
+        let frame = screen.visibleFrame
+        window.setFrameTopLeftPoint(NSPoint(x: frame.maxX - window.frame.width - 20, y: frame.maxY - 20))
+    }
+    window.orderFrontRegardless()
+
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        MainActor.assumeIsolated { controller.refresh() }
+    }
+    app.run()
+    exit(0)
+}
+
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "panel" {
+    guard CommandLine.arguments.count == 3,
+          let data = FileManager.default.contents(atPath: CommandLine.arguments[2]),
+          let spec = try? JSONDecoder().decode(PanelSpec.self, from: data),
+          let tool = spec.open.first, tool.hasPrefix("/")
+    else {
+        stderr("usage: approve panel <panel.json>\n")
+        exit(64)
+    }
+    MainActor.assumeIsolated { runPanel(spec) }
+}
+
 struct Prompt: Decodable {
     let title: String
     let subtitle: String?
@@ -282,6 +538,10 @@ struct Prompt: Decodable {
     let secrets_label: String?
     let secret_descriptions: [String: String]?
     let keychain_service: String?
+    let file: String?
+    let file_size: String?
+    let file_label: String?
+    let confirm: String?
 }
 
 guard CommandLine.arguments.count == 2,
@@ -316,6 +576,10 @@ final class Deny: NSObject {
     @objc func deny(_ sender: Any?) {
         stderr("denied with the deny button\n")
         exit(1)
+    }
+
+    @objc func confirm(_ sender: Any?) {
+        exit(0)
     }
 }
 
@@ -389,10 +653,21 @@ let approval = NSStackView()
 approval.orientation = .vertical
 approval.alignment = .centerX
 approval.spacing = 8
-if embedded {
+if let confirmTitle = prompt.confirm {
     approval.addArrangedSubview(label(prompt.hint, size: 11, color: .secondaryLabelColor))
+    let confirmButton = NSButton(title: confirmTitle, target: deny, action: #selector(Deny.confirm(_:)))
+    confirmButton.bezelColor = .controlAccentColor
+    confirmButton.refusesFirstResponder = true
+    let buttonRow = NSStackView(views: [denyButton, confirmButton])
+    buttonRow.orientation = .horizontal
+    buttonRow.spacing = 12
+    approval.addArrangedSubview(buttonRow)
+} else {
+    if embedded {
+        approval.addArrangedSubview(label(prompt.hint, size: 11, color: .secondaryLabelColor))
+    }
+    approval.addArrangedSubview(denyButton)
 }
-approval.addArrangedSubview(denyButton)
 approval.translatesAutoresizingMaskIntoConstraints = false
 approval.widthAnchor.constraint(equalToConstant: width).isActive = true
 
@@ -529,6 +804,27 @@ if !requestedSecrets.isEmpty {
 
     stack.addArrangedSubview(listStack)
     stack.setCustomSpacing(18, after: listStack)
+} else if let fileName = prompt.file {
+    stack.setCustomSpacing(14, after: requestBox)
+    let headerField = label(prompt.file_label ?? "Opens on this Mac:", size: 11, weight: .semibold, color: .secondaryLabelColor)
+    stack.addArrangedSubview(headerField)
+    stack.setCustomSpacing(8, after: headerField)
+
+    let iconView = NSImageView()
+    iconView.image = NSImage(systemSymbolName: "doc.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+    iconView.contentTintColor = .systemBlue
+    let nameField = NSTextField(wrappingLabelWithString: fileName)
+    nameField.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+    nameField.isSelectable = true
+    nameField.preferredMaxLayoutWidth = width - 100
+    let sizeField = label(prompt.file_size ?? "", size: 11.5, color: .secondaryLabelColor)
+    let fileRow = NSStackView(views: [iconView, nameField, sizeField])
+    fileRow.orientation = .horizontal
+    fileRow.alignment = .firstBaseline
+    fileRow.spacing = 8
+    stack.addArrangedSubview(fileRow)
+    stack.setCustomSpacing(18, after: fileRow)
 } else {
     stack.setCustomSpacing(18, after: requestBox)
 }
@@ -610,5 +906,7 @@ NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNot
     }
 }
 
-MainActor.assumeIsolated { evaluate() }
+if prompt.confirm == nil {
+    MainActor.assumeIsolated { evaluate() }
+}
 app.run()

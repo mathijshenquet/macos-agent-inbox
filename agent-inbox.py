@@ -17,6 +17,19 @@ GET  /secrets/<id>?token=<claim_token>  -> {"id", "state", ...}; on the first po
                 {"id", "state": "approved", "secrets": {...}} and wipes values from memory immediately
                 (one-shot claim; auto-wiped after 60 s; claim_token is never logged or written to disk)
 
+When files are enabled (--files), an agent can ask you to sign or edit a file:
+POST /files  {"name": "<file name: .pdf, .txt or .md>", "content": "<base64, <= 20 MiB>",
+              "reason": "<= 400 chars>", "agent": "<optional>", "reply_to": "<optional>"}
+              -> 202 {"id", "poll": "/files/<id>?token=<claim_token>"}
+GET  /files/<id>?token=...  -> {"id", "state", "name"}: state queued | asking | denied | expired | failed
+                | open | returned | cancelled | timed_out | withdrawn; once returned also "sha256", "size"
+                and "content": the path of the returned file
+GET  /files/<id>/content?token=...  -> the returned file's bytes
+DELETE /files/<id>?token=...  -> the agent withdraws its request (closes the file's panel)
+A dialog without Touch ID asks to open it; approved, it opens on this Mac (PDF in Preview, text
+in the text editor) next to a panel. Nothing goes back until you press Send in the panel and
+confirm with Touch ID.
+
 It listens on this Mac's tailnet address, where the sender is the tailnet node, and on any
 --listen ADDRESS:PORT=LABEL, where every request comes from LABEL: an ssh tunnel from a machine
 off the tailnet ends on such a loopback listener.
@@ -28,6 +41,7 @@ which hands an agent session on this Mac a fixed message that names only the req
 """
 
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -66,6 +80,18 @@ SECRET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 WHOIS_CACHE_TTL = 60
 WHOIS_CACHE_MAX = 256
 REQUEST_RETENTION = 7200
+FILE_MAX = 20 * 1024 * 1024
+# base64 of FILE_MAX plus the JSON around it.
+FILE_BODY_MAX = FILE_MAX * 4 // 3 + 64 * 1024
+FILES_OPEN_MAX = 3
+FILE_OPEN_TTL = 7 * 86400
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}")
+# The app each type opens in; never the default handler for the extension.
+FILE_OPENERS = {
+    ".pdf": ["/usr/bin/open", "-a", "Preview"],
+    ".txt": ["/usr/bin/open", "-t"],
+    ".md": ["/usr/bin/open", "-t"],
+}
 LIST_ALLOW_FILE = "secret-list-allow.json"
 # Serializes inbox writes across daemon processes; a dotfile, so a repo holding the inbox can ignore it.
 LOCK_FILE = ".agent-inbox.lock"
@@ -83,6 +109,33 @@ _whois_cache: dict[str, tuple[str, str, float]] = {}
 
 def valid_secret_name(name: object) -> bool:
     return isinstance(name, str) and bool(SECRET_NAME.fullmatch(name)) and ".." not in name
+
+
+def valid_file_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(FILE_NAME.fullmatch(name))
+        and ".." not in name
+        and Path(name).suffix.lower() in FILE_OPENERS
+    )
+
+
+def file_type_error(name: str, data: bytes) -> str | None:
+    if Path(name).suffix.lower() == ".pdf":
+        return None if data.startswith(b"%PDF-") else "content is not a PDF (no %PDF- header)"
+    if b"\0" in data:
+        return "content is not text"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "content is not UTF-8 text"
+    return None
+
+
+def human_size(size: int) -> str:
+    if size < 1024 * 1024:
+        return f"{max(1, round(size / 1024))} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
 
 
 def _normalize_secret_items(entries: list) -> list[dict[str, str]]:
@@ -116,6 +169,8 @@ class Gate:
         secret_env_file: Path | None = None,
         ensure_helper=None,
         icon: Path | None = None,
+        files: bool = False,
+        opener: list[str] | None = None,
     ):
         self.inbox = inbox
         self.helper = helper
@@ -127,6 +182,9 @@ class Gate:
         self.secret_backend = secret_backend
         self.secret_service = secret_service
         self.secret_env_file = secret_env_file
+        self.files = files
+        # Tests replace the opener; otherwise FILE_OPENERS picks one by extension.
+        self.opener = opener
         self.secret_backend_cmd = secret_backend_command(secret_backend) if secret_backend and secret_backend != "keychain" else None
         self.lock = threading.Condition()
         self.inbox_thread_lock = threading.Lock()
@@ -255,6 +313,7 @@ class Gate:
             and existing.get("decided_ts", 0.0)
             and existing["decided_ts"] < cutoff
             and not self.is_open(existing)
+            and existing["state"] != "open"
         ]
         for rid in stale:
             self.requests.pop(rid, None)
@@ -284,6 +343,8 @@ class Gate:
             self.lock.notify()
         if item["kind"] == "request":
             poll = f"/requests/{id}"
+        elif item["kind"] == "file":
+            poll = f"/files/{id}?token={claim_token}"
         else:
             poll = f"/secrets/{id}?token={claim_token}"
         log(f"queued {item['kind']} {id} from {sender}")
@@ -368,6 +429,130 @@ class Gate:
                 "missing": [],
             },
         )
+
+    def submit_file(self, ip: str, label: str | None, body: dict) -> tuple[int, dict]:
+        if not self.files:
+            return 404, {"error": "files are not enabled on this inbox"}
+        name = body.get("name")
+        content = body.get("content")
+        reason = body.get("reason")
+        agent = body.get("agent") or ""
+        reply_to = body.get("reply_to") or ""
+        if not isinstance(reply_to, str) or (reply_to and not REPLY_TO.fullmatch(reply_to)):
+            return 400, {"error": "reply_to: an hc terminal on your machine, as machine/terminal"}
+        if not all(isinstance(field, str) for field in (name, content, reason, agent)):
+            return 400, {"error": "name, content (base64) and reason must be strings; agent optional string"}
+        name = name.strip()
+        reason = reason.strip()
+        agent = agent.strip()
+        if not valid_file_name(name):
+            return 400, {"error": f"name: a plain file name ending in {', '.join(FILE_OPENERS)}, at most 100 characters"}
+        try:
+            data = base64.b64decode(content, validate=True)
+        except ValueError:
+            return 400, {"error": "content must be base64"}
+        if not 0 < len(data) <= FILE_MAX:
+            return 413, {"error": f"file: 1..{FILE_MAX} bytes"}
+        error = file_type_error(name, data)
+        if error:
+            return 400, {"error": error}
+        if not 0 < len(reason) <= REQUEST_MAX or CONTROL.search(reason) or reason.count("\n") > REQUEST_MAX_NEWLINES:
+            return 400, {"error": f"reason: 1..{REQUEST_MAX} characters, <= {REQUEST_MAX_NEWLINES} newlines, no control characters"}
+        if len(agent) > AGENT_MAX or SINGLE_LINE_CONTROL.search(agent):
+            return 400, {"error": f"agent: at most {AGENT_MAX} characters on one line"}
+        with self.lock:
+            pending = sum(
+                1 for r in self.requests.values() if r.get("kind") == "file" and r["state"] in ("queued", "asking", "open")
+            )
+        if pending >= FILES_OPEN_MAX:
+            return 429, {"error": f"{FILES_OPEN_MAX} files are already waiting for the owner", "retry_after": 3600}
+        return self._enqueue(
+            label or ip,
+            {
+                "kind": "file",
+                "ip": ip,
+                "label": label,
+                "agent": agent,
+                "request": reason,
+                "details": "",
+                "reply_to": reply_to,
+                "name": name,
+                "content": data,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "panel": None,
+            },
+        )
+
+    def _file_item(self, sender: str, id: str, token: str | None) -> dict | None:
+        """The sender's own file request, if the token is its claim token; call with self.lock held."""
+        item = self.requests.get(id)
+        expected = item.get("claim_token") if item else None
+        if (
+            not item
+            or item["sender"] != sender
+            or item.get("kind") != "file"
+            or not isinstance(token, str)
+            or not expected
+            or not secrets.compare_digest(token, expected)
+        ):
+            return None
+        return item
+
+    def file_status(self, sender: str, id: str, token: str | None) -> tuple[int, dict]:
+        if not self.files:
+            return 404, {"error": "files are not enabled on this inbox"}
+        with self.lock:
+            item = self._file_item(sender, id, token)
+            if not item:
+                return 404, {"error": "no such file request from this sender"}
+            reply = {"id": id, "state": item["state"], "name": item["name"]}
+            if item["state"] == "returned":
+                reply["sha256"] = item["returned_sha256"]
+                reply["size"] = item["returned_size"]
+                reply["content"] = f"/files/{id}/content?token={token}"
+            return 200, reply
+
+    def file_content(self, sender: str, id: str, token: str | None) -> tuple[int, dict | bytes]:
+        if not self.files:
+            return 404, {"error": "files are not enabled on this inbox"}
+        with self.lock:
+            item = self._file_item(sender, id, token)
+            if not item:
+                return 404, {"error": "no such file request from this sender"}
+            if item["state"] != "returned":
+                return 409, {"error": f"the file is not returned (state {item['state']})"}
+            path = self.inbox / id / item["name"]
+            expected = item["returned_sha256"]
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            return 409, {"error": "the file changed on the owner's Mac after it was sent back"}
+        return 200, data
+
+    def withdraw_file(self, sender: str, id: str, token: str | None) -> tuple[int, dict]:
+        if not self.files:
+            return 404, {"error": "files are not enabled on this inbox"}
+        with self.lock:
+            item = self._file_item(sender, id, token)
+            if not item:
+                return 404, {"error": "no such file request from this sender"}
+            state = item["state"]
+            if state == "queued":
+                self.queue.remove(id)
+                item["content"] = None
+                item["state"] = "withdrawn"
+                item["decided_ts"] = time.time()
+            elif state == "open":
+                item["state"] = "withdrawn"
+                panel = item.get("panel")
+                if panel:
+                    panel.terminate()
+            elif state == "asking":
+                return 409, {"error": "the owner is looking at the dialog now; try again in 2 minutes"}
+            else:
+                return 409, {"error": f"the request has ended (state {state})"}
+        log(f"withdrawn file {id} by {sender}")
+        return 200, {"id": id, "state": "withdrawn"}
 
     def get_secret_list(self, ip: str, label: str | None) -> tuple[int, dict]:
         if not self.secret_backend:
@@ -550,6 +735,8 @@ class Gate:
             except Exception as error:
                 with self.lock:
                     item["secret_values"] = None
+                    if "content" in item:
+                        item["content"] = None
                     item["state"] = "failed"
                     item["decided_ts"] = time.time()
                 log(f"failed {item['id']}: {type(error).__name__}")
@@ -571,6 +758,18 @@ class Gate:
             if item["state"] == "approved":
                 item["last_activity"] = time.time()
                 self.dispatch(folder)
+            return
+
+        if kind == "file":
+            if state != "approved":
+                with self.lock:
+                    item["content"] = None
+                    item["state"] = state
+                    item["decided_ts"] = time.time()
+                self.record(item, host, state=state)
+                log(f"{state} file {item['id']} from {host}")
+                return
+            self.open_file(item, host)
             return
 
         if kind == "secret-list-access":
@@ -636,6 +835,107 @@ class Gate:
         timer.start()
         log(f"approved secret {item['id']} ({len(item['names'])}) from {host}")
 
+    def _opener(self, path: Path) -> list[str]:
+        return [*(self.opener or FILE_OPENERS[path.suffix.lower()]), str(path)]
+
+    def open_file(self, item: dict, host: str):
+        folder = self.inbox / item["id"]
+        working = folder / item["name"]
+        with self._inbox_lock():
+            folder.mkdir(exist_ok=True)
+            (folder / f"original-{item['name']}").write_bytes(item["content"])
+            working.write_bytes(item["content"])
+        with self.lock:
+            item["content"] = None
+            item["state"] = "open"
+            item["opened_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            item["decided_ts"] = time.time()
+        try:
+            subprocess.run(self._opener(working), check=True, capture_output=True, timeout=30)
+        except Exception as error:
+            with self.lock:
+                item["state"] = "failed"
+            self.record(item, host)
+            log(f"could not open file {item['id']}: {error!r}")
+            return
+        self.record(item, host)
+        log(f"opened file {item['id']} from {host}")
+        threading.Thread(target=self.watch_file, args=(item, host, working), daemon=True).start()
+
+    def watch_file(self, item: dict, host: str, working: Path):
+        """Keeps the panel up until the owner sends the file back or cancels, the agent
+        withdraws, or FILE_OPEN_TTL passes."""
+        copy = self.copy
+        who = item["agent"] or host
+        panel = {
+            "title": copy["panel_title"].format(agent=who),
+            "subtitle": f"{item['name']} · {host}",
+            "icon": str(self.icon) if self.icon.exists() else None,
+            "request": item["request"],
+            "file": str(working),
+            "original_sha256": item["sha256"],
+            "open": self._opener(working),
+            # The app to save and close the document in; for text the panel asks macOS for the default editor.
+            "app": "com.apple.Preview" if working.suffix.lower() == ".pdf" else None,
+            "reason": copy["panel_reason"].format(name=item["name"], host=host),
+            "send": copy["panel_send"],
+            "cancel": copy["panel_cancel"],
+            "reopen": copy["panel_reopen"],
+            "changed": copy["panel_changed"],
+            "unchanged": copy["panel_unchanged"],
+            "save_hint": copy["panel_save_hint"],
+            "unchanged_confirm": copy["panel_unchanged_confirm"],
+            "unchanged_send": copy["panel_unchanged_send"],
+            "keep_editing": copy["panel_keep_editing"],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
+            json.dump(panel, file)
+        code: int | None
+        try:
+            proc = subprocess.Popen([str(self._helper_path()), "panel", file.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            with self.lock:
+                item["panel"] = proc
+                withdrawn = item["state"] == "withdrawn"
+            if withdrawn:
+                proc.terminate()
+            try:
+                code = proc.wait(timeout=FILE_OPEN_TTL)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait()
+                code = None
+        except Exception as error:
+            log(f"panel for file {item['id']} failed: {type(error).__name__}")
+            code = -1
+        finally:
+            Path(file.name).unlink(missing_ok=True)
+
+        returned: tuple[str, int] | None = None
+        if code == 0:
+            data = working.read_bytes()
+            if file_type_error(item["name"], data) is None:
+                returned = hashlib.sha256(data).hexdigest(), len(data)
+                os.chmod(working, 0o444)
+        with self.lock:
+            item["panel"] = None
+            if item["state"] == "withdrawn":
+                state = "withdrawn"
+            elif code is None:
+                state = "timed_out"
+            elif code == 0 and returned:
+                state = "returned"
+                item["returned_sha256"], item["returned_size"] = returned
+                item["returned_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            elif code == 1:
+                state = "cancelled"
+            else:
+                state = "failed"
+            item["state"] = state
+            item["decided_ts"] = time.time()
+        self.record(item, host)
+        log(f"{state} file {item['id']} from {host}")
+        self.notify(item)
+
     def ask(self, item: dict, host: str) -> tuple[str, str]:
         copy = self.copy
         kind = item.get("kind", "request")
@@ -661,6 +961,23 @@ class Gate:
             }
             if self.secret_backend == "keychain":
                 prompt["keychain_service"] = self.secret_service
+        elif kind == "file":
+            sub_tpl = copy["file_subtitle"] if has_agent else copy["file_subtitle_without_agent"]
+            prompt = {
+                "title": title,
+                "subtitle": sub_tpl.format(agent=item["agent"], host=host),
+                "icon": icon_path,
+                "request": item["request"],
+                "reason": copy["reason"].format(host=host),
+                "hint": copy["file_hint"],
+                "deny": copy["deny"],
+                "timeout_seconds": DIALOG_TIMEOUT,
+                "file": item["name"],
+                "file_size": human_size(item["size"]),
+                "file_label": copy["file_label"],
+                # Opening gives nothing away: a button instead of Touch ID. Sending back takes Touch ID.
+                "confirm": copy["file_confirm"],
+            }
         elif kind == "secret-list-access":
             sub_tpl = copy["secret_list_subtitle"] if has_agent else copy["secret_list_subtitle_without_agent"]
             body = copy["secret_list_request"].format(host=host)
@@ -716,10 +1033,12 @@ class Gate:
     def notify(self, item: dict):
         if not item.get("reply_to"):
             return
-        key = f"{item['state']}_message"
-        if key not in self.copy:
+        state = item["state"]
+        keys = [f"file_{state}_message", f"{state}_message"] if item.get("kind") == "file" else [f"{state}_message"]
+        key = next((k for k in keys if k in self.copy), None)
+        if key is None:
             return
-        message = self.copy[key].format(id=item["id"])
+        message = self.copy[key].format(id=item["id"], name=item.get("name", ""))
 
         def send():
             try:
@@ -772,7 +1091,14 @@ class Gate:
             }
             if kind != "request":
                 approval["kind"] = kind
-                if kind == "secret":
+                if kind == "file":
+                    approval["name"] = item["name"]
+                    approval["reason"] = item["request"]
+                    approval["sha256"] = item["sha256"]
+                    for key in ("opened_at", "returned_at", "returned_sha256"):
+                        if item.get(key):
+                            approval[key] = item[key]
+                elif kind == "secret":
                     approval["names"] = item["names"]
                     approval["reason"] = item["request"]
                     if item.get("missing"):
@@ -931,6 +1257,14 @@ def verify_helper(
     return "runtime" in (info.stderr or "")
 
 
+def swiftc_command(source: Path, info_plist: Path, out: Path) -> list[str]:
+    # A bare binary carries its Info.plist (the Apple Events purpose string) in __TEXT,__info_plist.
+    return [
+        "swiftc", "-O", "-o", str(out), str(source),
+        "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", str(info_plist),
+    ]
+
+
 def build_helper(
     source: Path,
     cache: Path,
@@ -940,11 +1274,12 @@ def build_helper(
     force_rebuild: bool = False,
 ) -> Path:
     # The Touch ID prompt names the program, so the binary is called agent-inbox.
+    info_plist = source.parent / "helper-Info.plist"
+    entitlements = source.parent / "helper.entitlements"
     hasher = hashlib.sha256(source.read_bytes())
-    hasher.update(b"\0")
-    hasher.update((sign_identity or "").encode())
-    hasher.update(b"\0")
-    hasher.update(identifier.encode())
+    for part in (info_plist.read_bytes(), entitlements.read_bytes(), (sign_identity or "").encode(), identifier.encode()):
+        hasher.update(b"\0")
+        hasher.update(part)
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
     if force_rebuild or not verify_helper(helper, sign_identity=sign_identity, identifier=identifier, expected_sha256=expected_sha256):
@@ -956,13 +1291,15 @@ def build_helper(
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
+            subprocess.run(swiftc_command(source, info_plist, tmp), check=True)
             subprocess.run(
                 [
                     "codesign",
                     "--force",
                     "--options",
                     "runtime",
+                    "--entitlements",
+                    str(entitlements),
                     "--identifier",
                     identifier,
                     "--sign",
@@ -998,13 +1335,13 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = HTTP_SOCKET_TIMEOUT
 
-        def _read_json(self) -> tuple[dict | None, tuple[int, dict] | None]:
+        def _read_json(self, limit: int = BODY_MAX) -> tuple[dict | None, tuple[int, dict] | None]:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 return None, (400, {"error": "invalid Content-Length"})
-            if not 0 < length <= BODY_MAX:
-                return None, (413, {"error": f"body: 1..{BODY_MAX} bytes of JSON"})
+            if not 0 < length <= limit:
+                return None, (413, {"error": f"body: 1..{limit} bytes of JSON"})
             raw = self.rfile.read(length)
             if len(raw) != length:
                 return None, (400, {"error": "truncated request body"})
@@ -1019,12 +1356,14 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
         def do_POST(self):
             path = urllib.parse.urlsplit(self.path).path
             message = re.fullmatch(r"/requests/([0-9a-f-]+)/messages", path)
-            if path not in ("/requests", "/secrets", "/secrets/list-access") and not message:
-                return self.reply(404, {"error": "POST /requests, /requests/<id>/messages, /secrets, or /secrets/list-access"})
-            no_store = path.startswith("/secrets")
-            body, err = self._read_json()
+            if path not in ("/requests", "/secrets", "/secrets/list-access", "/files") and not message:
+                return self.reply(404, {"error": "POST /requests, /requests/<id>/messages, /secrets, /secrets/list-access, or /files"})
+            no_store = path.startswith(("/secrets", "/files"))
+            body, err = self._read_json(FILE_BODY_MAX if path == "/files" and gate.files else BODY_MAX)
             if err:
                 return self.reply(*err, no_store=no_store)
+            if path == "/files":
+                return self.reply(*gate.submit_file(self.client_address[0], label, body), no_store=True)
             if message:
                 return self.reply(*gate.message(label or self.client_address[0], message[1], body))
             if path == "/secrets":
@@ -1043,10 +1382,38 @@ def serve(gate: Gate, address: str, port: int, label: str | None):
                 query = urllib.parse.parse_qs(parts.query)
                 token = (query.get("token") or [None])[0]
                 return self.reply(*gate.secret_status(label or self.client_address[0], secret_match[1], token), no_store=True)
+            file_match = re.fullmatch(r"/files/([0-9a-f-]+)(/content)?", path)
+            if file_match:
+                sender = label or self.client_address[0]
+                token = self._token(parts.query)
+                if file_match[2]:
+                    status, data = gate.file_content(sender, file_match[1], token)
+                    if isinstance(data, bytes):
+                        return self.reply_bytes(status, data)
+                    return self.reply(status, data, no_store=True)
+                return self.reply(*gate.file_status(sender, file_match[1], token), no_store=True)
             match = re.fullmatch(r"/requests/([0-9a-f-]+)", path)
             if not match:
-                return self.reply(404, {"error": "GET /requests/<id>, /secrets, or /secrets/<id>"})
+                return self.reply(404, {"error": "GET /requests/<id>, /secrets, /secrets/<id>, /files/<id>, or /files/<id>/content"})
             self.reply(*gate.status(label or self.client_address[0], match[1]))
+
+        def do_DELETE(self):
+            parts = urllib.parse.urlsplit(self.path)
+            match = re.fullmatch(r"/files/([0-9a-f-]+)", parts.path)
+            if not match:
+                return self.reply(404, {"error": "DELETE /files/<id>"})
+            self.reply(*gate.withdraw_file(label or self.client_address[0], match[1], self._token(parts.query)), no_store=True)
+
+        def _token(self, query: str) -> str | None:
+            return (urllib.parse.parse_qs(query).get("token") or [None])[0]
+
+        def reply_bytes(self, status: int, data: bytes):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
 
         def reply(self, status: int, data: dict, no_store: bool = False):
             payload = (json.dumps(data, ensure_ascii=False) + "\n").encode()
@@ -1124,6 +1491,7 @@ def main():
         default=None,
         help="Optional KEY=VALUE env file loaded ONLY into external secret backend subprocesses",
     )
+    parser.add_argument("--files", action="store_true", help="enable /files: agents ask you to sign or edit a file")
     parser.add_argument("--sign-identity", default=None, help="macOS codesign identity for the Touch ID/Keychain helper")
     parser.add_argument("--sign-identifier", default=DEFAULT_IDENTIFIER, help="codesign bundle identifier for the helper")
     args = parser.parse_args()
@@ -1164,6 +1532,7 @@ def main():
         secret_env_file=secret_env_file,
         ensure_helper=ensure_helper,
         icon=args.icon,
+        files=args.files,
     )
     threading.Thread(target=gate.run, daemon=True).start()
     servers = [threading.Thread(target=serve, args=(gate, *split_listen(listen)), daemon=True) for listen in args.listen]

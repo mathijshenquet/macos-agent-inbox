@@ -1,5 +1,5 @@
-# Cross-platform Home Manager module: installs the `agent-inbox-secret` CLI on Linux or macOS
-# hosts that request Touch-ID-approved secrets from a Mac running `services.agent-inbox`.
+# Cross-platform Home Manager module: installs the `agent-inbox-secret` and `agent-inbox-sign` CLIs
+# on Linux or macOS hosts that ask a Mac running `services.agent-inbox` for secrets or signatures.
 {
   config,
   lib,
@@ -11,18 +11,31 @@ let
   serverProvidesCli =
     (config.services.agent-inbox.enable or false)
     && (config.services.agent-inbox.secrets.enable or false);
-  clientCli = pkgs.writeShellScriptBin "agent-inbox-secret" ''
-    ${lib.optionalString (cfg.url != null) ''
-      if [ -z "''${AGENT_INBOX_URL:-}" ]; then
-        export AGENT_INBOX_URL=${lib.escapeShellArg cfg.url}
-      fi
-    ''}
-    exec ${pkgs.python3}/bin/python3 -I ${./agent-inbox-secret.py} "$@"
-  '';
+  serverProvidesSign =
+    (config.services.agent-inbox.enable or false)
+    && (config.services.agent-inbox.files.enable or false);
+  # agent-inbox-sign imports agent-inbox-secret.py from its own directory.
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./agent-inbox-secret.py
+      ./agent-inbox-sign.py
+    ];
+  };
+  cli =
+    name:
+    pkgs.writeShellScriptBin name ''
+      ${lib.optionalString (cfg.url != null) ''
+        if [ -z "''${AGENT_INBOX_URL:-}" ]; then
+          export AGENT_INBOX_URL=${lib.escapeShellArg cfg.url}
+        fi
+      ''}
+      exec ${pkgs.python3}/bin/python3 -I ${src}/${name}.py "$@"
+    '';
 in
 {
   options.programs.agent-inbox-secret = {
-    enable = lib.mkEnableOption "agent-inbox-secret client CLI";
+    enable = lib.mkEnableOption "the agent-inbox client CLIs: agent-inbox-secret and agent-inbox-sign";
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -31,7 +44,9 @@ in
     };
   };
 
-  config = lib.mkIf (cfg.enable && !serverProvidesCli) {
-    home.packages = [ clientCli ];
+  config = lib.mkIf cfg.enable {
+    home.packages =
+      lib.optional (!serverProvidesCli) (cli "agent-inbox-secret")
+      ++ lib.optional (!serverProvidesSign) (cli "agent-inbox-sign");
   };
 }

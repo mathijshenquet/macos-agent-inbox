@@ -14,7 +14,10 @@ let
     fileset = lib.fileset.unions [
       ./agent-inbox.py
       ./agent-inbox-secret.py
+      ./agent-inbox-sign.py
       ./approve.swift
+      ./helper-Info.plist
+      ./helper.entitlements
       ./copy.json
       ./icon.svg
       ./deliver
@@ -46,6 +49,14 @@ let
       fi
     ''}
     exec ${pkgs.python3}/bin/python3 -I ${src}/agent-inbox-secret.py "$@"
+  '';
+  signCli = pkgs.writeShellScriptBin "agent-inbox-sign" ''
+    ${lib.optionalString (defaultUrl != null) ''
+      if [ -z "''${AGENT_INBOX_URL:-}" ]; then
+        export AGENT_INBOX_URL=${lib.escapeShellArg defaultUrl}
+      fi
+    ''}
+    exec ${pkgs.python3}/bin/python3 -I ${src}/agent-inbox-sign.py "$@"
   '';
 in
 {
@@ -120,6 +131,11 @@ in
         description = "Optional KEY=VALUE file loaded ONLY into external secret backend subprocesses (never exposed to /requests sessions).";
       };
     };
+    files.enable = lib.mkEnableOption ''
+      /files: an agent asks you to sign or edit a file (PDF, .txt, .md). You approve opening it in
+      the dialog; it opens next to a panel and goes back only when you send it with Touch ID.
+      Also installs `agent-inbox-sign` for agents on this Mac
+    '';
     path = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [
@@ -184,12 +200,13 @@ in
           message = "services.agent-inbox: duplicate label across tunnels / local listener.";
         }
         {
-          assertion = !(cfg.secrets.enable && cfg.secrets.backend == "keychain" && cfg.secrets.signIdentity == null);
+          assertion =
+            !(cfg.secrets.enable && cfg.secrets.backend == "keychain" && cfg.secrets.signIdentity == null);
           message = "services.agent-inbox.secrets.backend = \"keychain\" requires secrets.signIdentity (an Apple Developer ID or local Code Signing cert in Keychain Access) so rebuilds do not strand existing Keychain ACLs.";
         }
       ];
 
-    home.packages = lib.optional cfg.secrets.enable secretCli;
+    home.packages = lib.optional cfg.secrets.enable secretCli ++ lib.optional cfg.files.enable signCli;
 
     launchd.agents = {
       agent-inbox = {
@@ -217,6 +234,7 @@ in
             cfg.model
           ]
           ++ lib.optional (!cfg.tailnet) "--no-tailnet"
+          ++ lib.optional cfg.files.enable "--files"
           ++ lib.optionals cfg.local [
             "--listen"
             "127.0.0.1:${toString cfg.port}=${localLabel}"

@@ -317,11 +317,13 @@ def ensure_local_helper(args) -> Path:
     sign_identity = args.sign_identity if args.sign_identity is not None else os.environ.get("AGENT_INBOX_SIGN_IDENTITY") or None
     identifier = args.sign_identifier or os.environ.get("AGENT_INBOX_SIGN_IDENTIFIER") or DEFAULT_IDENTIFIER
 
+    # Must build the same binary as the daemon's build_helper: same inputs, same digest.
+    info_plist = src_dir / "helper-Info.plist"
+    entitlements = src_dir / "helper.entitlements"
     hasher = hashlib.sha256(source.read_bytes())
-    hasher.update(b"\0")
-    hasher.update((sign_identity or "").encode())
-    hasher.update(b"\0")
-    hasher.update(identifier.encode())
+    for part in (info_plist.read_bytes(), entitlements.read_bytes(), (sign_identity or "").encode(), identifier.encode()):
+        hasher.update(b"\0")
+        hasher.update(part)
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
 
@@ -336,13 +338,21 @@ def ensure_local_helper(args) -> Path:
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
+            subprocess.run(
+                [
+                    "swiftc", "-O", "-o", str(tmp), str(source),
+                    "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", str(info_plist),
+                ],
+                check=True,
+            )
             subprocess.run(
                 [
                     "codesign",
                     "--force",
                     "--options",
                     "runtime",
+                    "--entitlements",
+                    str(entitlements),
                     "--identifier",
                     identifier,
                     "--sign",

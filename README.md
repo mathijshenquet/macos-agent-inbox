@@ -75,6 +75,7 @@ Options in `module.nix`:
 | `deliver` | `"hc"` | Deliverer name (`hc`, `claude-print`) or executable path |
 | `model` | `null` | Model for the agent session (`claude --model`, e.g. `"opus"`); `null` keeps claude's default |
 | `language` | `"en"` | Language for the dialog and hand-off message (`en` or `nl`) |
+| `files.enable` | `false` | Enable `/files` (agents ask you to sign or edit a file) and install `agent-inbox-sign` |
 | `secrets.enable` | `false` | Enable Touch-ID-gated `/secrets` endpoints and install `agent-inbox-secret` |
 | `secrets.backend` | `"keychain"` | Secret backend: `keychain` (macOS Keychain), `1password`, or executable path |
 | `secrets.service` | `"agent-inbox"` | Keychain service name or 1Password vault name |
@@ -196,6 +197,44 @@ agent-inbox-secret revoke-list buildbox
 
 See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remote agents' global instructions.
 
+## Signing files (opt-in)
+
+When `services.agent-inbox.files.enable = true` (or `--files`), an agent can hand you a file to sign or edit and get it back. Like the secrets broker it is deterministic: no agent session on your Mac ever sees the file.
+
+1. The agent runs `agent-inbox-sign request letter.pdf --reason "Please sign loan letter 1."` (a PDF, `.txt` or `.md`, at most 20 MiB; a PDF must start with `%PDF-`, text must be UTF-8).
+2. A dialog shows who asks, the reason and the file's name and size, with **Open** and **Deny**. Opening gives nothing away, so this dialog takes no Touch ID; the usual limits apply (one waiting request per sender, 2 minutes, a 10-minute block after 3 denials in a row).
+3. On Open, the file is written to the request's folder as `original-<name>` and `<name>`, and the working copy opens in a fixed app: Preview for PDF, your default text editor for text, never the default handler for the extension. A floating panel shows whether the file changed since it opened, with **Send back**, **Cancel** and **Open again**.
+4. You sign or edit it (in Preview: Tools → Annotate → Signature). Saving sends nothing: Preview saves into the file on its own.
+5. **Send back** first gets pending edits onto disk: a coordinated read asks Preview's document to save, and a document that still reports `modified` is saved over Apple Events. It asks first when the file has not changed, then takes Touch ID, then closes the document in its app (saving) before anything is read. The daemon then checks the type again, records the sha256 and makes the working copy read-only. **Cancel** sends nothing. The first Send back asks once whether agent-inbox may control Preview (or your text editor); without that, it still sends what is on disk and leaves the document open.
+6. The agent's `agent-inbox-sign` polls, fetches the file, checks its sha256 and writes it to `--out` (default: the name with `.signed` before the extension).
+
+At most 3 files wait at a time, across all senders. An open file waits up to 7 days (`timed_out` after that). The agent can withdraw its request with `agent-inbox-sign withdraw <poll>`, which closes the panel. Open files live in the daemon's memory: if it restarts, the panel closes and the agent's poll answers `404`; the files stay in the inbox folder.
+
+### Endpoints
+
+- `POST /files`: `{"name": "letter.pdf", "content": "<base64>", "reason": "...", "agent": "...", "reply_to": "machine/t7"}` (body at most ~27 MiB) → `202 {"id", "poll": "/files/<id>?token=<claim_token>"}`
+- `GET /files/<id>?token=...`: `{"id", "state", "name"}`, with `state` `queued`, `asking`, `denied`, `expired`, `failed`, `open`, `returned`, `cancelled`, `timed_out` or `withdrawn`; once `returned` also `sha256`, `size` and `content`, the path of the file
+- `GET /files/<id>/content?token=...`: the returned file (`409` if it changed on the Mac after it was sent)
+- `DELETE /files/<id>?token=...`: withdraw the request
+
+With a `reply_to`, the agent's hc terminal also gets a fixed notice when the request ends: returned, cancelled, timed out, failed, or denied or expired in the dialog.
+
+### Client CLI (`agent-inbox-sign`)
+
+Installed with the client module (`programs.agent-inbox-secret.enable = true`) next to `agent-inbox-secret`, and on the Mac itself by `files.enable`:
+
+```sh
+# Send a file and wait until it comes back (can take days; the Mac may sleep in between)
+agent-inbox-sign request letter.pdf --reason "Please sign loan letter 1." --agent "bookkeeper (kuc)" --out signed/letter.pdf
+
+# Or send it, keep the poll path, and take it up later
+agent-inbox-sign request letter.pdf --reason "..." --detach      # prints {"id", "poll", "out", "wait"}
+agent-inbox-sign wait '/files/<id>?token=...' --out signed/letter.pdf
+agent-inbox-sign withdraw '/files/<id>?token=...'
+```
+
+It exits `0` when the file came back and `1` when the request ended without it.
+
 ## Files in the inbox
 
 `agent-inbox` only writes files; it does not version them. For a history, put the inbox folder in a git repository of your own and commit it when you like (ignore `.agent-inbox.lock`, the lock that serializes the daemon's writes). On startup it writes `icon.svg` to the inbox. Every decided request gets its own folder named `<YYYYMMDD-HHMMSS>-<6-hex>/`:
@@ -206,6 +245,7 @@ See [AGENTS.md.example](AGENTS.md.example) for a snippet to paste into your remo
 - `messages/NNN-agent.txt`: each message from the sender during the conversation.
 - `closed`: written by the session when it is done; ends the conversation.
 - `session.txt`: output written by the `claude-print` deliverer.
+- For a file to sign: `original-<name>` (as the agent sent it) and `<name>` (the copy you edited, read-only once sent back); `approval.json` then also holds `kind: "file"`, `name`, `reason`, `sha256`, `opened_at`, and once returned `returned_at` and `returned_sha256`.
 
 ## License
 
