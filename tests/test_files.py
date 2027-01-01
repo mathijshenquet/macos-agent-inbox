@@ -314,6 +314,9 @@ class FilesHttpAndCliTest(unittest.TestCase):
         out = self.work / "letter.signed.pdf"
         self.assertEqual(out.read_bytes(), SIGNED)
         self.assertEqual(json.loads(res.stdout)["sha256"], hashlib.sha256(SIGNED).hexdigest())
+        umask = os.umask(0)
+        os.umask(umask)
+        self.assertEqual(out.stat().st_mode & 0o777, 0o666 & ~umask)
 
         # An existing --out is kept unless --force.
         res = self.run_cli("request", str(source), "--reason", "again")

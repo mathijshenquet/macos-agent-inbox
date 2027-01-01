@@ -16,6 +16,8 @@ let
       ./agent-inbox-secret.py
       ./agent-inbox-sign.py
       ./approve.swift
+      ./helper-Info.plist
+      ./helper.entitlements
       ./copy.json
       ./icon.svg
       ./deliver

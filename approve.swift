@@ -284,6 +284,7 @@ struct PanelSpec: Decodable {
     let file: String
     let original_sha256: String
     let open: [String]
+    let app: String?
     let reason: String
     let send: String
     let cancel: String
@@ -310,6 +311,18 @@ func panelLabel(_ text: String, size: CGFloat, width: CGFloat, weight: NSFont.We
     return field
 }
 
+// The app's AppleScript standard suite, for the open document at `path`: nil when the app is not
+// running, does not answer, or the owner did not allow agent-inbox to control it.
+func documentScript(app: String, path: String, _ command: String, _ tail: String = "") -> NSAppleEventDescriptor? {
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: app).isEmpty else { return nil }
+    let quoted = path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let source = "tell application id \"\(app)\" to \(command) (every document whose path is \"\(quoted)\") \(tail)"
+    var error: NSDictionary?
+    let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+    if let error { stderr("apple events to \(app): \(error)\n") }
+    return error == nil ? result : nil
+}
+
 @MainActor final class FilePanel: NSObject {
     let spec: PanelSpec
     let status: NSTextField
@@ -334,8 +347,36 @@ func panelLabel(_ text: String, size: CGFloat, width: CGFloat, weight: NSFont.We
         status.textColor = changed ? .systemGreen : .secondaryLabelColor
     }
 
+    // The path the app reports for its document: realpath(3), as Preview reports /private/tmp/...
+    // (Foundation's resolvingSymlinksInPath strips /private, and then no document matches).
+    var documentPath: String {
+        guard let resolved = realpath(spec.file, nil) else { return spec.file }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    var editor: String? {
+        spec.app ?? NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: spec.file))
+            .flatMap { Bundle(url: $0)?.bundleIdentifier }
+    }
+
+    // What goes back is what is on disk, so get the app's pending edits there first: a coordinated
+    // read asks file presenters (an autosaving NSDocument such as Preview's) to save, and a document
+    // that still reports `modified` is saved over Apple Events.
+    func flush() {
+        var error: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: URL(fileURLWithPath: spec.file), options: [], error: &error) { _ in }
+        if let app = editor,
+           let modified = documentScript(app: app, path: documentPath, "get modified of"),
+           (1...max(modified.numberOfItems, 1)).contains(where: { modified.atIndex($0)?.booleanValue == true })
+        {
+            _ = documentScript(app: app, path: documentPath, "save")
+        }
+    }
+
     @objc func send(_ sender: Any?) {
         guard context == nil else { return }
+        flush()
         stamp = nil
         refresh()
         NSApp.activate(ignoringOtherApps: true)
@@ -350,7 +391,14 @@ func panelLabel(_ text: String, size: CGFloat, width: CGFloat, weight: NSFont.We
         self.context = context
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: spec.reason) { success, error in
             DispatchQueue.main.async { @MainActor in
-                if success { exit(0) }
+                if success {
+                    // Close it, saving, before the daemon reads the file: an edit made after Touch ID
+                    // still lands, and nothing edits the file once it has gone back.
+                    if let app = self.editor {
+                        _ = documentScript(app: app, path: self.documentPath, "close", "saving yes")
+                    }
+                    exit(0)
+                }
                 stderr("touch id: \(error?.localizedDescription ?? "?")\n")
                 self.context = nil
             }

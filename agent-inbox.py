@@ -138,12 +138,6 @@ def human_size(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
-def quarantine(path: Path):
-    # Marks the file as downloaded, as a browser would; best effort.
-    flag = f"0081;{int(time.time()):x};agent-inbox;"
-    subprocess.run(["xattr", "-w", "com.apple.quarantine", flag, str(path)], capture_output=True)
-
-
 def _normalize_secret_items(entries: list) -> list[dict[str, str]]:
     by_name: dict[str, str] = {}
     for entry in entries:
@@ -851,7 +845,6 @@ class Gate:
             folder.mkdir(exist_ok=True)
             (folder / f"original-{item['name']}").write_bytes(item["content"])
             working.write_bytes(item["content"])
-        quarantine(working)
         with self.lock:
             item["content"] = None
             item["state"] = "open"
@@ -882,6 +875,8 @@ class Gate:
             "file": str(working),
             "original_sha256": item["sha256"],
             "open": self._opener(working),
+            # The app to save and close the document in; for text the panel asks macOS for the default editor.
+            "app": "com.apple.Preview" if working.suffix.lower() == ".pdf" else None,
             "reason": copy["panel_reason"].format(name=item["name"], host=host),
             "send": copy["panel_send"],
             "cancel": copy["panel_cancel"],
@@ -1262,6 +1257,14 @@ def verify_helper(
     return "runtime" in (info.stderr or "")
 
 
+def swiftc_command(source: Path, info_plist: Path, out: Path) -> list[str]:
+    # A bare binary carries its Info.plist (the Apple Events purpose string) in __TEXT,__info_plist.
+    return [
+        "swiftc", "-O", "-o", str(out), str(source),
+        "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", str(info_plist),
+    ]
+
+
 def build_helper(
     source: Path,
     cache: Path,
@@ -1271,11 +1274,12 @@ def build_helper(
     force_rebuild: bool = False,
 ) -> Path:
     # The Touch ID prompt names the program, so the binary is called agent-inbox.
+    info_plist = source.parent / "helper-Info.plist"
+    entitlements = source.parent / "helper.entitlements"
     hasher = hashlib.sha256(source.read_bytes())
-    hasher.update(b"\0")
-    hasher.update((sign_identity or "").encode())
-    hasher.update(b"\0")
-    hasher.update(identifier.encode())
+    for part in (info_plist.read_bytes(), entitlements.read_bytes(), (sign_identity or "").encode(), identifier.encode()):
+        hasher.update(b"\0")
+        hasher.update(part)
     digest = hasher.hexdigest()[:12]
     helper = cache / digest / "agent-inbox"
     if force_rebuild or not verify_helper(helper, sign_identity=sign_identity, identifier=identifier, expected_sha256=expected_sha256):
@@ -1287,13 +1291,15 @@ def build_helper(
         os.close(fd)
         tmp = Path(tmp_name)
         try:
-            subprocess.run(["swiftc", "-O", "-o", str(tmp), str(source)], check=True)
+            subprocess.run(swiftc_command(source, info_plist, tmp), check=True)
             subprocess.run(
                 [
                     "codesign",
                     "--force",
                     "--options",
                     "runtime",
+                    "--entitlements",
+                    str(entitlements),
                     "--identifier",
                     identifier,
                     "--sign",
